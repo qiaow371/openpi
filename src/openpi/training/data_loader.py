@@ -18,6 +18,7 @@ import torch
 import openpi.models.model as _model
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
+from openpi.training.episode_frame_cache import install_episode_frame_cache
 import openpi.transforms as _transforms
 
 T_co = TypeVar("T_co", covariant=True)
@@ -64,6 +65,21 @@ class TransformedDataset(Dataset[T_co]):
 
     def __len__(self) -> int:
         return len(self._dataset)
+
+
+
+class IndexedSubset(Dataset[T_co]):
+    """Keep a fixed list of source indices. Used for data.frame_stride."""
+
+    def __init__(self, dataset: Dataset, indices: Sequence[int]):
+        self._dataset = dataset
+        self._indices = list(indices)
+
+    def __getitem__(self, index: SupportsIndex) -> T_co:
+        return self._dataset[self._indices[index.__index__()]]
+
+    def __len__(self) -> int:
+        return len(self._indices)
 
 
 class IterableTransformedDataset(IterableDataset[T_co]):
@@ -184,6 +200,94 @@ def inspect_subtask_sidecar(repo_id: str | None) -> dict:
     return out
 
 
+def find_spans_file(meta: pathlib.Path, data_config) -> pathlib.Path | None:
+    """Sidecar chosen by ``data.annotation_source``, then the legacy filenames."""
+    source = getattr(data_config, "annotation_source", None)
+    names: list[str] = []
+    if source:
+        names.append(f"subtask_spans_{source}.jsonl")
+    names.extend(("episodes_detailed_task.jsonl", "subtask_spans.jsonl"))
+    for name in names:
+        cand = meta / name
+        if cand.is_file():
+            return cand
+    return None
+
+
+def find_segments_file(meta: pathlib.Path, data_config) -> pathlib.Path:
+    source = getattr(data_config, "annotation_source", None)
+    names: list[str] = []
+    if source:
+        names.append(f"subtask_segments_{source}.jsonl")
+    names.append("subtask_segments.jsonl")
+    for name in names:
+        cand = meta / name
+        if cand.is_file():
+            return cand
+    return meta / "subtask_segments.jsonl"
+
+
+def _subtask_hit_frames(repo_id: str, label: str, data_config=None) -> set[tuple[int, int]]:
+    """Frames where either hand's segment label matches. Spans are half-open [t0, t1)."""
+    import json
+
+    meta = pathlib.Path(repo_id) / "meta"
+    path = find_segments_file(meta, data_config) if data_config is not None else meta / "subtask_segments.jsonl"
+    if not path.is_file():
+        raise FileNotFoundError(f"subtask_repeat needs {path}")
+    want = str(label)
+    hits: set[tuple[int, int]] = set()
+    with path.open() as handle:
+        for line in handle:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            if str(obj.get("label")) != want:
+                continue
+            episode = int(obj["episode"])
+            for frame in range(int(obj["t0"]), int(obj["t1"])):
+                hits.add((episode, frame))
+    return hits
+
+
+def apply_subtask_repeat(dataset: Dataset, data_config: _config.DataConfig) -> Dataset:
+    """Append extra copies of anchor indices whose either-hand label is boosted.
+
+    ``{pick: 2}`` lists each pick anchor twice. Other anchors stay once.
+    """
+    repeat = getattr(data_config, "subtask_repeat", None) or {}
+    if not repeat:
+        return dataset
+    if isinstance(dataset, IndexedSubset):
+        base = dataset._dataset
+        source = list(dataset._indices)
+    else:
+        base = dataset
+        source = list(range(len(dataset)))
+    if not hasattr(base, "hf_dataset"):
+        raise TypeError("subtask_repeat needs a LeRobot dataset with hf_dataset")
+    episodes = base.hf_dataset["episode_index"]
+    frames = base.hf_dataset["frame_index"]
+    expanded = list(source)
+    for label, times in repeat.items():
+        copies = int(times)
+        if copies < 1:
+            raise ValueError(f"subtask_repeat[{label}] must be >= 1, got {copies}")
+        if copies == 1:
+            continue
+        hits = _subtask_hit_frames(str(data_config.repo_id), str(label), data_config)
+        matched = [index for index in source if (int(episodes[index]), int(frames[index])) in hits]
+        expanded.extend(matched * (copies - 1))
+        print(
+            f"subtask_repeat {label} x{copies}: {len(matched)}/{len(source)} anchors, "
+            f"dataset {len(source)} -> {len(expanded)}"
+        )
+    if len(expanded) == len(source):
+        return dataset
+    return IndexedSubset(base, expanded)
+
+
 def create_torch_dataset(
     data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
@@ -195,24 +299,47 @@ def create_torch_dataset(
         return FakeDataset(model_config, num_samples=1024)
 
     dataset_meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+    stride = int(getattr(data_config, "frame_stride", 1))
+    if stride < 1:
+        raise ValueError(f"data.frame_stride must be >= 1, got {stride}")
+    fps = float(dataset_meta.fps)
+    if stride != 1:
+        logging.info(
+            "frame_stride=%s on fps=%s: keep frame_index %% %s == 0; "
+            "action chunk frames 0,%s,%s,...",
+            stride,
+            fps,
+            stride,
+            stride,
+            stride * 2,
+        )
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
         delta_timestamps={
-            key: [t / dataset_meta.fps for t in range(action_horizon)] for key in data_config.action_sequence_keys
+            key: [(t * stride) / fps for t in range(action_horizon)]
+            for key in data_config.action_sequence_keys
         },
     )
+    dataset = install_episode_frame_cache(dataset)
+    if stride > 1:
+        frame_index = np.asarray(dataset.hf_dataset["frame_index"])
+        keep = np.flatnonzero((frame_index % stride) == 0).tolist()
+        logging.info(
+            "frame_stride=%s keeps %s/%s samples",
+            stride,
+            len(keep),
+            len(dataset),
+        )
+        dataset = IndexedSubset(dataset, keep)
+
+    dataset = apply_subtask_repeat(dataset, data_config)
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
 
     if getattr(data_config, "prompt_from_subtask", False):
         root = pathlib.Path(dataset_meta.root) / "meta"
-        spans_file = None
-        for name in ("episodes_detailed_task.jsonl", "subtask_spans.jsonl"):
-            cand = root / name
-            if cand.is_file():
-                spans_file = cand
-                break
+        spans_file = find_spans_file(root, data_config)
         if spans_file is not None:
             cov = inspect_subtask_sidecar(str(dataset_meta.root))
             logging.info(
@@ -227,6 +354,32 @@ def create_torch_dataset(
             logging.warning(
                 "data.prompt_from_subtask=true but meta/episodes_detailed_task.jsonl missing; using global task only"
             )
+
+    if getattr(data_config, "subtask_ce", False):
+        root = pathlib.Path(dataset_meta.root) / "meta"
+        spans_file = find_spans_file(root, data_config)
+        if spans_file is not None:
+            cov = inspect_subtask_sidecar(str(dataset_meta.root))
+            logging.info(
+                "Attaching subtask CE labels from %s (%s/%s episodes, %s spans); action prompt stays task",
+                spans_file,
+                cov["annotated_episodes"],
+                cov["total_episodes"],
+                cov["spans"],
+            )
+            dataset = TransformedDataset(dataset, [_transforms.AttachSubtaskFromSpans.from_jsonl(spans_file)])
+        else:
+            logging.warning(
+                "data.subtask_ce=true but meta/episodes_detailed_task.jsonl missing; CE labels will be empty"
+            )
+
+    # Debug log: keep per-frame subtask text for detailed_loss/subtask/* even when
+    # it is not the action prompt and CE is off. Does not overwrite ``prompt``.
+    if not getattr(data_config, "subtask_ce", False):
+        root = pathlib.Path(dataset_meta.root) / "meta"
+        spans_file = find_spans_file(root, data_config)
+        if spans_file is not None:
+            dataset = TransformedDataset(dataset, [_transforms.AttachSubtaskFromSpans.from_jsonl(spans_file)])
 
     return dataset
 
@@ -260,14 +413,18 @@ def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip
             )
         norm_stats = data_config.norm_stats
 
+    tfs = [*data_config.repack_transforms.inputs]
+    lengths = _load_episode_lengths(data_config.repo_id)
+    if lengths:
+        tfs.append(AttachEpisodePart(lengths))
+    tfs += [
+        *data_config.data_transforms.inputs,
+        _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
+        *data_config.model_transforms.inputs,
+    ]
     return TransformedDataset(
         dataset,
-        [
-            *data_config.repack_transforms.inputs,
-            *data_config.data_transforms.inputs,
-            _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
-            *data_config.model_transforms.inputs,
-        ],
+        tfs,
     )
 
 
@@ -288,14 +445,18 @@ def transform_iterable_dataset(
             )
         norm_stats = data_config.norm_stats
 
+    tfs = [*data_config.repack_transforms.inputs]
+    lengths = _load_episode_lengths(data_config.repo_id)
+    if lengths:
+        tfs.append(AttachEpisodePart(lengths))
+    tfs += [
+        *data_config.data_transforms.inputs,
+        _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
+        *data_config.model_transforms.inputs,
+    ]
     return IterableTransformedDataset(
         dataset,
-        [
-            *data_config.repack_transforms.inputs,
-            *data_config.data_transforms.inputs,
-            _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
-            *data_config.model_transforms.inputs,
-        ],
+        tfs,
         is_batched=is_batched,
     )
 
@@ -578,11 +739,167 @@ class TorchDataLoader:
                     yield jax.tree.map(torch.as_tensor, batch)
 
 
+def _load_episode_lengths(repo_id) -> dict:
+    """LeRobot meta/episodes.jsonl → {episode_index: length}."""
+    import json
+
+    if not repo_id or str(repo_id) == "fake":
+        return {}
+    candidates = [pathlib.Path(str(repo_id)) / "meta" / "episodes.jsonl"]
+    try:
+        meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
+        candidates.append(pathlib.Path(meta.root) / "meta" / "episodes.jsonl")
+    except Exception:
+        pass
+    path = next((p for p in candidates if p.is_file()), None)
+    if path is None:
+        return {}
+    out = {}
+    with path.open() as f:
+        for line in f:
+            line = line.strip()
+            if not line:
+                continue
+            obj = json.loads(line)
+            ep = int(obj.get("episode_index", obj.get("episode_id", -1)))
+            n = obj.get("length", obj.get("num_frames"))
+            if ep >= 0 and n:
+                out[ep] = int(n)
+    return out
+
+
+class AttachEpisodePart:
+    """Tag sample with ep_part in {1..5}: equal time quintile of its episode. No VLM."""
+
+    def __init__(self, lengths, n_parts: int = 5):
+        self._lengths = {int(k): int(v) for k, v in (lengths or {}).items()}
+        self._n = int(n_parts)
+
+    def __call__(self, data):
+        if not isinstance(data, dict) or not self._lengths:
+            return data
+        ep = data.get("episode_index", data.get("episode"))
+        fr = data.get("frame_index")
+        if ep is None or fr is None:
+            return data
+        try:
+            ep = int(ep.item() if hasattr(ep, "item") else ep)
+            fr = int(fr.item() if hasattr(fr, "item") else fr)
+        except Exception:
+            return data
+        n = self._lengths.get(ep)
+        if not n:
+            return data
+        if fr < 0:
+            fr = 0
+        if fr >= n:
+            fr = n - 1
+        part = min(self._n, max(1, int(fr * self._n / n) + 1))
+        data = dict(data)
+        data["ep_part"] = str(part)
+        # Only the string label goes downstream. 0-d frame_index/episode_index
+        # are in some LeRobot norm_stats.json; Normalize would IndexError.
+        data.pop("frame_index", None)
+        data.pop("episode_index", None)
+        return data
+
+
+def _drop_non_numeric(tree):
+    """torch.as_tensor cannot take numpy.str_ / object leaves (e.g. leftover subtask text)."""
+    if isinstance(tree, dict):
+        out = {}
+        for key, value in tree.items():
+            if isinstance(value, np.ndarray) and value.dtype.kind in ("U", "S", "O"):
+                continue
+            out[key] = _drop_non_numeric(value)
+        return out
+    return tree
+
+
+_LOSS_CAT_MAX = 96  # utf-8 bytes; closed-set subtask phrases fit, long task prompts do not
+
+
+def _item_cat_str(item, key: str) -> str:
+    if not isinstance(item, dict):
+        return ""
+    v = item.get(key, "")
+    if v is None:
+        return ""
+    if hasattr(v, "item"):
+        try:
+            v = v.item()
+        except Exception:
+            v = str(v)
+    return str(v).strip()
+
+
+def _encode_loss_cat_batch(strs: list[str], max_len: int = _LOSS_CAT_MAX) -> np.ndarray:
+    arr = np.zeros((len(strs), max_len), dtype=np.uint8)
+    for i, s in enumerate(strs):
+        b = (s or "").encode("utf-8", errors="replace")[:max_len]
+        if b:
+            arr[i, : len(b)] = np.frombuffer(b, dtype=np.uint8)
+    return arr
+
+
+def _decode_loss_cat_batch(tensor) -> list[str] | None:
+    if tensor is None:
+        return None
+    if hasattr(tensor, "detach"):
+        tensor = tensor.detach().cpu().numpy()
+    arr = np.asarray(tensor)
+    if arr.ndim != 2:
+        return None
+    out = []
+    for row in arr:
+        text = bytes(int(x) for x in row.tolist()).split(b"\x00", 1)[0]
+        out.append(text.decode("utf-8", errors="replace").strip())
+    return out
+
+
+def _pack_loss_cats(items) -> dict:
+    """Keep prompt/subtask/ep_part through collate as uint8 so debug log can group FM by category."""
+    packed = {}
+    prompts = [_item_cat_str(it, "prompt") for it in items]
+    subtasks = [_item_cat_str(it, "subtask") for it in items]
+    if any(prompts):
+        packed["loss_cat_prompt"] = _encode_loss_cat_batch(prompts)
+    if any(subtasks):
+        packed["loss_cat_subtask"] = _encode_loss_cat_batch(subtasks)
+    parts = [_item_cat_str(it, "ep_part") for it in items]
+    if any(parts):
+        packed["loss_cat_ep_part"] = _encode_loss_cat_batch(parts)
+    return packed
+
+
+def _unpack_loss_cats(batch, data_config) -> dict:
+    repo = ""
+    if data_config is not None:
+        repo = str(getattr(data_config, "repo_id", "") or "")
+    repo = os.path.basename(str(repo).rstrip("/")) or "dataset"
+    cats = {"dataset": repo}
+    if isinstance(batch, dict):
+        decoded = _decode_loss_cat_batch(batch.get("loss_cat_subtask"))
+        if decoded:
+            cats["subtask"] = decoded
+        decoded_p = _decode_loss_cat_batch(batch.get("loss_cat_prompt"))
+        if decoded_p:
+            cats["prompt"] = decoded_p
+        decoded_e = _decode_loss_cat_batch(batch.get("loss_cat_ep_part"))
+        if decoded_e:
+            cats["ep_part"] = decoded_e
+    return cats
+
+
 def _collate_fn(items):
     """Collate the batch elements into batched numpy arrays."""
     # Make sure to convert to numpy arrays before stacking since some of the incoming elements
     # may be JAX arrays.
-    return jax.tree.map(lambda *xs: np.stack([np.asarray(x) for x in xs], axis=0), *items)
+    batched = jax.tree.map(lambda *xs: np.stack([np.asarray(x) for x in xs], axis=0), *items)
+    batched = _drop_non_numeric(batched)
+    if isinstance(batched, dict):
+        batched.update(_pack_loss_cats(items))
+    return batched
 
 
 def _worker_init_fn(worker_id: int) -> None:
@@ -647,4 +964,5 @@ class DataLoaderImpl(DataLoader):
 
     def __iter__(self):
         for batch in self._data_loader:
+            self._debug_loss_cats = _unpack_loss_cats(batch, self._data_config)
             yield _model.Observation.from_dict(batch), batch["actions"]

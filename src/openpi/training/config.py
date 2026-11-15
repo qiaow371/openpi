@@ -89,11 +89,22 @@ class DataConfig:
     # LeRobot dataset is using different keys to represent the action.
     action_sequence_keys: Sequence[str] = ("actions",)
 
+    # Action chunk step in source frames. 1 = consecutive frames.
+    # 15 Hz with stride 3 reads frames 0, 3, 6, ... (5 Hz). YAML: data.frame_stride: 3
+    frame_stride: int = 1
+
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
     # If true and ``<repo>/meta/subtask_spans.jsonl`` exists, overwrite prompt
     # per frame with the matching subtask (π0.5 ˆℓ). Misses keep the global task.
     prompt_from_subtask: bool = False
+    # Which span file to read: ``ecot`` → subtask_spans_ecot.jsonl,
+    # ``qwen32`` → subtask_spans_qwen32.jsonl. Unset keeps the old filename.
+    # YAML: data.annotation_source: qwen32
+    annotation_source: str | None = None
+    # YAML: data.subtask_repeat: {pick: 2}
+    # Duplicate those anchor frames in the training index. Disk data stays one copy.
+    subtask_repeat: dict[str, int] | None = None
 
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None
@@ -254,6 +265,8 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
     prompt_from_task: bool = True
     # YAML: data.prompt_from_subtask: true  （需要 meta/episodes_detailed_task.jsonl）
     prompt_from_subtask: bool = False
+    # YAML: data.annotation_source: ecot | qwen32
+    annotation_source: str | None = None
     # If true, this will convert the joint and gripper values from the standard Aloha space to
     # the space used by the pi internal runtime which was used to train the base model. People who
     # use standard Aloha data should set this to true.
@@ -261,6 +274,11 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
     # make_bool_mask(*delta_action_dims). Aloha14D:(6,-1,6,-1) TongBot16D:(7,7,-1,-1)
     # YAML: data.delta_action_dims: [7, 7, -1, -1]
     delta_action_dims: Sequence[int] = (6, -1, 6, -1)
+    # Source-frame step of the action chunk. YAML: data.frame_stride: 3
+    # keeps the 15 Hz dataset and samples every 3rd frame (5 Hz).
+    frame_stride: int = 1
+    # YAML: data.subtask_repeat: {pick: 2}
+    subtask_repeat: dict[str, int] | None = None
 
     # Repack transforms.
     repack_transforms: tyro.conf.Suppress[_transforms.Group] = dataclasses.field(
@@ -304,6 +322,9 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
             action_sequence_keys=self.action_sequence_keys,
             prompt_from_task=self.prompt_from_task,
             prompt_from_subtask=self.prompt_from_subtask,
+            annotation_source=self.annotation_source,
+            frame_stride=int(self.frame_stride),
+            subtask_repeat=dict(self.subtask_repeat) if self.subtask_repeat else None,
         )
 
 

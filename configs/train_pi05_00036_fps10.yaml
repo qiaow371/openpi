@@ -27,9 +27,9 @@ model:
   action_horizon: 50
 
 lr_schedule:
-  warmup_steps: 500
-  peak_lr: 2.5e-5
-  decay_lr: 2.5e-6
+  warmup_steps: 250
+  peak_lr: 1.0e-4
+  decay_lr: 1.0e-5
 
 optimizer:
   b1: 0.9
