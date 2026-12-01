@@ -39,12 +39,6 @@ class Pi0Config(_model.BaseModelConfig):
     depth_encoder_num_heads: int = 12  # Number of attention heads in depth encoder
     depth_encoder_mlp_dim: int | None = None  # MLP dimension in depth encoder (default: 4 * output_dim)
     depth_encoder_dropout: float = 0.0  # Dropout rate in depth encoder
-    # Auxiliary depth loss on DepthEncoder tokens. 0 disables it.
-    # L = L_ssi + depth_aux_grad_weight * L_gm, same pair Depth Anything V2
-    # takes from MiDaS (LiheYoung/Depth-Anything-V2). Added on top of the
-    # action flow-matching loss, so the logged loss is action + weight * aux.
-    depth_aux_weight: float = 0.0
-    depth_aux_grad_weight: float = 0.5
     
     # Tactile encoder support
     use_tactile_encoder: bool = False  # Whether to use tactile encoder for processing tactile force data

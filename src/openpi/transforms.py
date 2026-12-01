@@ -259,7 +259,7 @@ class RepackTransform(DataTransformFn):
         result = jax.tree.map(get_value, self.structure)
         # Keep language/CE fields that the LeRobot sample already has; the
         # structure map usually only lists images/state/actions.
-        for k in ("prompt", "subtask", "episode_index", "frame_index", "ep_part"):
+        for k in ("prompt", "subtask", "task", "episode_index", "frame_index", "ep_part", "annotation", "annotation_steps"):
             if k in data and k not in result:
                 result[k] = data[k]
         return result
@@ -404,6 +404,34 @@ class SubsampleActions(DataTransformFn):
 
     def __call__(self, data: DataDict) -> DataDict:
         data["actions"] = data["actions"][:: self.stride]
+        return data
+
+
+
+# TongBot storage [L0..L6, R0..R6, LG, RG] <-> train slots [L0..L6, LG, R0..R6, RG].
+TONG_TO_INTERLEAVED = (0, 1, 2, 3, 4, 5, 6, 14, 7, 8, 9, 10, 11, 12, 13, 15)
+INTERLEAVED_TO_TONG = (0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 7, 15)
+
+
+@dataclasses.dataclass(frozen=True)
+class ReorderActionDims(DataTransformFn):
+    """Permute the last axis of state and actions. Pad dims past len(perm) stay put."""
+
+    perm: tuple[int, ...]
+
+    def __call__(self, data: DataDict) -> DataDict:
+        idx = np.asarray(self.perm, dtype=np.int64)
+        n = int(idx.shape[0])
+        for key in ("state", "actions"):
+            if key not in data:
+                continue
+            arr = np.asarray(data[key])
+            if arr.shape[-1] < n:
+                raise ValueError(f"{key} last dim {arr.shape[-1]} < perm {n}")
+            if arr.shape[-1] == n:
+                data[key] = arr[..., idx]
+            else:
+                data[key] = np.concatenate([arr[..., idx], arr[..., n:]], axis=-1)
         return data
 
 
@@ -707,33 +735,11 @@ class TokenizePrompt(DataTransformFn):
 
         if not isinstance(prompt, str):
             prompt = prompt.item()
+        if not str(data.get("task") or "").strip():
+            data["task"] = str(prompt)
 
         tokens, token_masks = self.tokenizer.tokenize(prompt, state)
         return {**data, "tokenized_prompt": tokens, "tokenized_prompt_mask": token_masks}
-
-
-@dataclasses.dataclass(frozen=True)
-class TokenizeSubtaskCE(DataTransformFn):
-    """Keep the task prompt for action FM; tokenize subtask as a CE target."""
-
-    tokenizer: _tokenizer.PaligemmaTokenizer
-
-    def __call__(self, data: DataDict) -> DataDict:
-        prompt = data.get("prompt", "")
-        if not isinstance(prompt, str):
-            prompt = prompt.item() if hasattr(prompt, "item") else str(prompt)
-        sub = data.get("subtask", "")
-        if not isinstance(sub, str):
-            sub = sub.item() if hasattr(sub, "item") else str(sub)
-        tokens, mask, labels = self.tokenizer.tokenize_subtask_ce(prompt, sub)
-        out = {
-            **data,
-            "tokenized_subtask_ce": tokens,
-            "tokenized_subtask_ce_mask": mask,
-            "tokenized_subtask_ce_labels": labels,
-        }
-        out.pop("subtask", None)  # string field cannot be torch.as_tensor'd in collate
-        return out
 
 
 @dataclasses.dataclass(frozen=True)
@@ -791,7 +797,7 @@ class PromptFromLeRobotTask(DataTransformFn):
         if (prompt := self.tasks.get(task_index)) is None:
             raise ValueError(f"{task_index=} not found in task mapping: {self.tasks}")
 
-        return {**data, "prompt": prompt}
+        return {**data, "prompt": prompt, "task": prompt}
 
 
 def _as_int(value) -> int:
@@ -823,8 +829,6 @@ class PromptFromSubtaskSpans(DataTransformFn):
                 if not line:
                     continue
                 obj = json.loads(line)
-                if obj.get("keep") is False:
-                    continue
                 if "action_config" in obj:
                     ep = int(obj.get("episode_index", obj.get("episode_id", 0)))
                     for sl in obj["action_config"]:
@@ -850,28 +854,6 @@ class PromptFromSubtaskSpans(DataTransformFn):
             if t0 <= fr < t1:
                 return {**data, "prompt": text}
         return data
-
-
-@dataclasses.dataclass(frozen=True)
-class AttachSubtaskFromSpans(DataTransformFn):
-    """Write per-frame ``subtask`` for CE without replacing the task prompt."""
-
-    spans: dict[int, tuple[tuple[int, int, str], ...]]
-
-    @classmethod
-    def from_jsonl(cls, path: str | pathlib.Path) -> "AttachSubtaskFromSpans":
-        loaded = PromptFromSubtaskSpans.from_jsonl(path)
-        return cls(spans=loaded.spans)
-
-    def __call__(self, data: DataDict) -> DataDict:
-        if "episode_index" not in data or "frame_index" not in data:
-            return data
-        ep = _as_int(data["episode_index"])
-        fr = _as_int(data["frame_index"])
-        for t0, t1, text in self.spans.get(ep, ()):
-            if t0 <= fr < t1:
-                return {**data, "subtask": text}
-        return {**data, "subtask": data.get("subtask", "")}
 
 
 @dataclasses.dataclass(frozen=True)

@@ -296,6 +296,16 @@ class AlohaInputs(transforms.DataTransformFn):
 
         if "prompt" in data:
             inputs["prompt"] = data["prompt"]
+        if "subtask" in data:
+            inputs["subtask"] = data["subtask"]
+        if "ep_part" in data:
+            inputs["ep_part"] = data["ep_part"]
+        if "task" in data:
+            inputs["task"] = data["task"]
+        if "annotation" in data:
+            inputs["annotation"] = data["annotation"]
+        if "annotation_steps" in data:
+            inputs["annotation_steps"] = data["annotation_steps"]
 
         return inputs
 

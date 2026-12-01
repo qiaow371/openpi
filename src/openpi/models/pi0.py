@@ -184,16 +184,8 @@ class Pi0(_model.BaseModel):
                 dtype=config.dtype,
                 rngs=rngs,
             )
-            aux_weight = float(getattr(config, "depth_aux_weight", 0.0) or 0.0)
-            if aux_weight > 0:
-                from openpi.models.depth_aux import DepthAuxHead
-
-                self.depth_aux_head = DepthAuxHead(paligemma_config.width, rngs=rngs)
-            else:
-                self.depth_aux_head = None
         else:
             self.depth_encoder = None
-            self.depth_aux_head = None
         
         # Initialize tactile encoder if enabled
         if config.use_tactile_encoder:
@@ -248,7 +240,7 @@ class Pi0(_model.BaseModel):
 
     @at.typecheck
     def embed_prefix(
-        self, obs: _model.Observation, *, train: bool = False
+        self, obs: _model.Observation
     ) -> tuple[at.Float[at.Array, "b s emb"], at.Bool[at.Array, "b s"], at.Bool[at.Array, " s"]]:
         input_mask = []
         ar_mask = []
@@ -281,7 +273,7 @@ class Pi0(_model.BaseModel):
                     # 只使用指定的深度图（如果 depth_image_keys 为空则使用全部）
                     if name not in depth_keys:
                         continue
-                    depth_tokens, _ = self.depth_encoder(depth_img, train=train)
+                    depth_tokens, _ = self.depth_encoder(depth_img, train=False)
                     tokens.append(depth_tokens)
                     depth_mask = obs.depths_masks.get(name, jnp.ones((depth_tokens.shape[0],), dtype=jnp.bool_))
                     input_mask.append(
@@ -441,7 +433,7 @@ class Pi0(_model.BaseModel):
         u_t = noise - actions
 
         # one big forward pass of prefix + suffix at once
-        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation, train=train)
+        prefix_tokens, prefix_mask, prefix_ar_mask = self.embed_prefix(observation)
         suffix_tokens, suffix_mask, suffix_ar_mask, adarms_cond = self.embed_suffix(observation, x_t, time)
         input_mask = jnp.concatenate([prefix_mask, suffix_mask], axis=1)
         ar_mask = jnp.concatenate([prefix_ar_mask, suffix_ar_mask], axis=0)
@@ -453,33 +445,6 @@ class Pi0(_model.BaseModel):
         v_t = self.action_out_proj(suffix_out[:, -self.action_horizon :])
 
         return jnp.mean(jnp.square(v_t - u_t), axis=-1)
-
-    def depth_aux_loss(self, observation: _model.Observation, *, train: bool = False) -> at.Float[at.Array, ""]:
-        """Depth Anything V2 auxiliary loss. Scalar, 0 when depth is missing."""
-        from openpi.models.depth_aux import scale_shift_gradient_loss
-
-        if self.depth_aux_head is None or observation.depths is None:
-            return jnp.asarray(0.0, dtype=jnp.float32)
-        grad_weight = float(getattr(self.config, "depth_aux_grad_weight", 0.5))
-        terms = []
-        for name, depth_img in observation.depths.items():
-            image = depth_img
-            if image.shape[-1] != 1:
-                image = image[..., :1]
-            tokens, _ = self.depth_encoder(image, train=train)
-            pred = self.depth_aux_head(tokens, int(image.shape[1]), int(image.shape[2]))
-            target = image[..., 0]
-            valid = jnp.isfinite(target)
-            sample_mask = None
-            if observation.depths_masks is not None:
-                sample_mask = observation.depths_masks.get(name)
-            if sample_mask is not None:
-                valid = valid & sample_mask[..., None, None]
-            mask = valid.astype(jnp.float32)
-            terms.append(scale_shift_gradient_loss(pred, target, mask, grad_weight=grad_weight))
-        if not terms:
-            return jnp.asarray(0.0, dtype=jnp.float32)
-        return jnp.mean(jnp.stack(terms))
 
     @override
     def sample_actions(

@@ -405,8 +405,6 @@ def save_train_config(
     prompt_meta = {
         "prompt_from_task": bool(getattr(data, "prompt_from_task", False)) if data is not None else None,
         "prompt_from_subtask": bool(getattr(data, "prompt_from_subtask", False)) if data is not None else None,
-        "subtask_ce": bool(getattr(data, "subtask_ce", False)) if data is not None else None,
-        "subtask_ce_weight": getattr(data, "subtask_ce_weight", None) if data is not None else None,
         "repo_id": getattr(data, "repo_id", None) if data is not None else None,
     }
     try:
@@ -915,28 +913,27 @@ def load_train_loss_history(output_dir: Path | str) -> tuple[list[int], list[flo
         return [], []
 
 
-def load_train_unpad_history(output_dir: Path | str, n_steps: int) -> list[float | None]:
-    """Unpad loss aligned with ``steps``. Missing or short history stays empty slots."""
-    n_steps = max(0, int(n_steps))
+def load_train_unpad_history(output_dir: Path | str, n: int) -> list[float | None]:
+    """Unpad curve aligned to the saved train-loss history. Missing points stay None."""
+    blank: list[float | None] = [None] * int(n)
     path = Path(output_dir) / TRAIN_LOSS_HISTORY_NAME
-    if n_steps == 0 or not path.is_file():
-        return [None] * n_steps
+    if not path.is_file():
+        return blank
     try:
         with path.open("r", encoding="utf-8") as f:
             payload = json.load(f)
         raw = payload.get("unpad_losses")
-        if not isinstance(raw, list) or len(raw) != n_steps:
-            return [None] * n_steps
+        if not isinstance(raw, list):
+            return blank
         out: list[float | None] = []
-        for value in raw:
-            if value is None:
-                out.append(None)
-            else:
-                out.append(float(value))
+        for value in raw[: int(n)]:
+            out.append(None if value is None else float(value))
+        while len(out) < int(n):
+            out.append(None)
         return out
     except Exception:
-        logging.exception("Failed to load unpad history from %s", path)
-        return [None] * n_steps
+        logging.exception("Failed to load unpad history %s", path)
+        return blank
 
 
 def save_train_loss_plot(
@@ -960,10 +957,10 @@ def save_train_loss_plot(
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
         history_path = output_dir / TRAIN_LOSS_HISTORY_NAME
-        payload: dict[str, Any] = {"steps": list(steps), "losses": list(losses)}
-        if unpad_losses is not None and len(unpad_losses) == len(steps):
-            payload["unpad_losses"] = [None if v is None else float(v) for v in unpad_losses]
         with history_path.open("w", encoding="utf-8") as f:
+            payload = {"steps": list(steps), "losses": list(losses)}
+            if unpad_losses is not None:
+                payload["unpad_losses"] = [None if v is None else float(v) for v in unpad_losses]
             json.dump(payload, f)
 
         import matplotlib
@@ -971,25 +968,18 @@ def save_train_loss_plot(
         matplotlib.use("Agg")
         import matplotlib.pyplot as plt
         import numpy as np
-        from matplotlib.ticker import FormatStrFormatter, MultipleLocator
+        from matplotlib.ticker import FormatStrFormatter, MaxNLocator
 
         xs = np.asarray(steps, dtype=float)
         ys = np.asarray(losses, dtype=float)
-        unpad = np.full(len(ys), np.nan, dtype=float)
-        if unpad_losses is not None and len(unpad_losses) == len(ys):
-            for i, value in enumerate(unpad_losses):
-                if value is None:
-                    continue
-                try:
-                    unpad[i] = float(value)
-                except (TypeError, ValueError):
-                    continue
         plot_path = output_dir / filename
         fig, ax = plt.subplots()
-        ax.plot(xs, ys, label="loss", color="C0")
-        unpad_on = np.isfinite(unpad)
-        if int(unpad_on.sum()) >= 2:
-            ax.plot(xs[unpad_on], unpad[unpad_on], label="unpad", color="C1")
+        ax.plot(xs, ys, label="train", color="C0")
+        if unpad_losses is not None and len(unpad_losses) == len(steps):
+            pairs = [(float(x), float(y)) for x, y in zip(xs, unpad_losses) if y is not None]
+            if pairs:
+                ux, uy = zip(*pairs)
+                ax.plot(ux, uy, label="unpad", color="C1")
 
         train_min = float(np.min(ys))
         train_min_step = float(xs[int(np.argmin(ys))])
@@ -1008,49 +998,11 @@ def save_train_loss_plot(
             clip_on=False,
         )
 
-        # 尾部经常落到 0.00x（0.006、0.008）。刻度跟这段的量级走，不能收成 0.01。
-        n = len(ys)
-        cut = int(n * 0.8) if n >= 10 else 0
-        tail_parts = [ys[cut:]]
-        if int(unpad_on[cut:].sum()) >= 1:
-            tail_parts.append(unpad[cut:][np.isfinite(unpad[cut:])])
-        tail = np.concatenate(tail_parts)
-        level = float(np.median(tail))
-        lo = float(np.min(tail))
-        hi = float(np.max(tail))
-        fine = level < 0.02
-        if fine:
-            top = max(hi, lo + max(level * 0.3, 1e-4))
-            span = max(top - lo, 1e-6)
-            pad = span * 0.2
-            ax.set_ylim(lo - pad, top + pad)
-            raw_step = span / 8
-            step = 1e-4
-            for cand in (1e-5, 2e-5, 5e-5, 1e-4, 2e-4, 5e-4):
-                if cand >= raw_step * 0.6:
-                    step = cand
-                    break
-            fmt = "%.5f"
-        else:
-            span_y = np.concatenate([ys, unpad[unpad_on]]) if int(unpad_on.sum()) else ys
-            ymin = float(np.min(span_y))
-            ymax = float(np.max(span_y))
-            span = max(ymax - ymin, 1e-8)
-            pad = span * 0.08
-            ax.set_ylim(ymin - pad, ymax + pad)
-            raw_step = span / 8
-            step = 1e-2
-            for cand in (1e-4, 2e-4, 5e-4, 1e-3, 2e-3, 5e-3, 1e-2, 2e-2, 5e-2):
-                if cand >= raw_step * 0.6:
-                    step = cand
-                    break
-            fmt = "%.4f" if step < 1e-2 else "%.3f"
-        ax.yaxis.set_major_locator(MultipleLocator(step))
-        ax.yaxis.set_major_formatter(FormatStrFormatter(fmt))
-        ax.texts[-1].set_text(format(train_min, fmt.replace("%", "")))
+        ax.yaxis.set_major_locator(MaxNLocator(nbins=12))
+        ax.yaxis.set_major_formatter(FormatStrFormatter("%.5f"))
         ax.set_xlabel("step")
         ax.set_ylabel("loss")
-        ax.set_title(title if not fine else title + "  y 0.00x")
+        ax.set_title(title)
         ax.legend()
         fig.tight_layout()
         fig.subplots_adjust(right=0.86)

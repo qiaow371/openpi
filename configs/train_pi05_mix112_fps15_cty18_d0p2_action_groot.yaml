@@ -1,0 +1,72 @@
+# 和 train_pi05_mix112_fps15_cty18_d0p2_action.yaml 同一套配方。
+# flow_loss: groot = 只对真实动作维做 MSE 均值，pad 不进分子也不进分母。
+# 时间插值仍是 π0.5：x_t = t*noise + (1-t)*actions，目标 u_t = noise - actions。
+config_name: pi05_aloha
+framework: pytorch
+
+exp_name: mix_108_36_91_73_112_PI05_cty18_bs768_ah50_fps15_d0p2_action_groot
+project_name: openpi
+checkpoint_base_dir: /workspace/outputs
+assets_base_dir: ./assets
+
+batch_size: 768
+num_epochs: 10
+seed: 42
+num_workers: 16
+log_interval: 100
+save_every_epochs: 1
+keep_period: 5000
+overwrite: false
+resume: false
+wandb_enabled: false
+fsdp_devices: 8
+ema_decay: 0.99
+trainable_modules: action
+flow_loss: groot
+
+pytorch_training_precision: bfloat16
+pytorch_weight_path: /workspace/openpi/models/pi05_fixed
+
+model:
+  action_horizon: 50
+
+lr_schedule:
+  warmup_steps: 250
+  peak_lr: 1.0e-4
+  decay_lr: 1.0e-5
+  decay_steps: 124300
+
+optimizer:
+  b1: 0.9
+  b2: 0.95
+  eps: 1.0e-8
+  weight_decay: 1.0e-10
+  clip_gradient_norm: 1.0
+
+data:
+  repo_id: /workspace/openpi/datasets/mix_108_36_91_73_112
+  target_fps: 15
+  action_delay_sec: 0.2
+  assets:
+    assets_dir: /workspace/openpi/assets/mix_108_36_91_73_112_d7171_train
+    asset_id: "."
+  default_prompt: "With both hands, pick up the yellow banana and the yellow lemon and put them into the black box; then take the green vegetables and place them into the blue box."
+  prompt_from_task: true
+  prompt_from_subtask: false
+  adapt_to_pi: false
+  delta_action_dims: [7, -1, 7, -1]
+  interleave_grippers: true
+  val_ratio: 0.1
+  val_seed: 42
+  image_keys:
+    - observation.images.front
+    - observation.images.left
+    - observation.images.right
+  drop_cameras: []
+  # 默认三路都输入。0.0 是不丢。
+  camera_drop_prob:
+    head: 0.0
+    left_wrist: 0.0
+    right_wrist: 0.0
+  # false 时不读 meta/faktual_selected.json。
+  faktual: false

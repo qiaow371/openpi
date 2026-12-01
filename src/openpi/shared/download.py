@@ -12,7 +12,10 @@ import urllib.parse
 import filelock
 import fsspec
 import fsspec.generic
-import tqdm_loggable.auto as tqdm
+try:
+    import tqdm_loggable.auto as tqdm
+except ModuleNotFoundError:
+    import tqdm.auto as tqdm
 
 # Environment variable to control cache directory path, ~/.cache/openpi will be used by default.
 _OPENPI_DATA_HOME = "OPENPI_DATA_HOME"

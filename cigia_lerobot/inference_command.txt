@@ -1,0 +1,6 @@
+cd /home/cigai-24-3/CIGAI_code/VLA/songling/cigia_lerobot/scripts
+
+python lerobot_inference-ros2.py \
+  --policy act \
+  --pretrained_model_name_or_path \
+  /media/cigai-24-3/KINGSTON/1/songlin_agx_ACT_bs64_steps10101_0714_165248/checkpoints/010101/pretrained_model
