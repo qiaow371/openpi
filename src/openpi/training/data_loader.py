@@ -303,6 +303,7 @@ def create_torch_dataset(
     if stride < 1:
         raise ValueError(f"data.frame_stride must be >= 1, got {stride}")
     fps = float(dataset_meta.fps)
+    delay = float(getattr(data_config, "action_delay_sec", 0.0) or 0.0)
     if stride != 1:
         logging.info(
             "frame_stride=%s on fps=%s: keep frame_index %% %s == 0; "
@@ -316,7 +317,7 @@ def create_torch_dataset(
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
         delta_timestamps={
-            key: [(t * stride) / fps for t in range(action_horizon)]
+            key: [delay + (t * stride) / fps for t in range(action_horizon)]
             for key in data_config.action_sequence_keys
         },
     )
@@ -402,7 +403,14 @@ def create_rlds_dataset(
     )
 
 
-def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip_norm_stats: bool = False) -> Dataset:
+def _camera_inputs(data_config, *, camera_drop: bool):
+    inputs = data_config.data_transforms.inputs
+    if camera_drop:
+        return inputs
+    return tuple(item for item in inputs if type(item).__name__ != "CameraDropProb")
+
+
+def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip_norm_stats: bool = False, camera_drop: bool = True) -> Dataset:
     """Transform the dataset by applying the data transforms."""
     norm_stats = {}
     if data_config.repo_id != "fake" and not skip_norm_stats:
@@ -418,7 +426,7 @@ def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip
     if lengths:
         tfs.append(AttachEpisodePart(lengths))
     tfs += [
-        *data_config.data_transforms.inputs,
+        *_camera_inputs(data_config, camera_drop=camera_drop),
         _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
         *data_config.model_transforms.inputs,
     ]
@@ -434,6 +442,7 @@ def transform_iterable_dataset(
     *,
     skip_norm_stats: bool = False,
     is_batched: bool = False,
+    camera_drop: bool = True,
 ) -> IterableDataset:
     """Transform the dataset by applying the data transforms."""
     norm_stats = {}
@@ -450,7 +459,7 @@ def transform_iterable_dataset(
     if lengths:
         tfs.append(AttachEpisodePart(lengths))
     tfs += [
-        *data_config.data_transforms.inputs,
+        *_camera_inputs(data_config, camera_drop=camera_drop),
         _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
         *data_config.model_transforms.inputs,
     ]
@@ -494,8 +503,12 @@ def create_data_loader(
     skip_norm_stats: bool = False,
     framework: Literal["jax", "pytorch"] = "jax",
     episode_allowlist: set[int] | None = None,
+    camera_drop: bool = True,
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
     """Create a data loader for training.
+
+    ``data.faktual`` restricts the loader to the selected episodes' train split
+    and loads the stats written for that split.
 
     Args:
         config: The training configuration.
@@ -505,10 +518,22 @@ def create_data_loader(
         skip_norm_stats: Whether to skip data normalization.
         framework: The framework to use ("jax" or "pytorch").
     """
+    from openpi.training.faktual import prepare, train_allowlist
+
+    config = prepare(config)
+    faktual_train = train_allowlist(config)
+    if faktual_train is not None:
+        episode_allowlist = (
+            faktual_train
+            if episode_allowlist is None
+            else set(episode_allowlist) & faktual_train
+        )
     data_config = config.data.create(config.assets_dirs, config.model)
     logging.info(f"data_config: {data_config}")
 
     if data_config.rlds_data_dir is not None:
+        if faktual_train is not None:
+            raise ValueError("data.faktual 只用于 LeRobot 数据集")
         return create_rlds_data_loader(
             data_config,
             action_horizon=config.model.action_horizon,
@@ -532,6 +557,7 @@ def create_data_loader(
         skip_norm_stats=skip_norm_stats,
         framework=framework,
         episode_allowlist=episode_allowlist,
+        camera_drop=camera_drop,
     )
 
 
@@ -549,6 +575,7 @@ def create_torch_data_loader(
     seed: int = 0,
     framework: str = "jax",
     episode_allowlist: set[int] | None = None,
+    camera_drop: bool = True,
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
     """Create a data loader for training.
 
@@ -571,7 +598,7 @@ def create_torch_data_loader(
     if episode_allowlist is not None:
         dataset = FilterByEpisode(dataset, episode_allowlist)
         logging.info("FilterByEpisode keep %s frames from %s episodes", len(dataset), len(episode_allowlist))
-    dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
+    dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats, camera_drop=camera_drop)
 
     # Use TorchDataLoader for both frameworks
     # For PyTorch DDP, create DistributedSampler and divide batch size by world size

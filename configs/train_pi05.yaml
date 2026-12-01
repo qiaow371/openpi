@@ -92,3 +92,15 @@ data:
   prompt_from_subtask: true
   adapt_to_pi: false
   delta_action_dims: [7, 7, -1, -1]
+  # faktual: true 时只训练 meta/faktual_selected.json 里的 episode，并留出 10% 做验证。
+  # 不写 faktual_selected 就读 {repo_id}/meta/faktual_selected.json。
+  # 验证不进统计、也不进训练。统计写到 {repo_id}/faktual/norm_stats.json，
+  # 训练入口会改读这个文件。false 时数据集和统计都保持上面的 assets。
+  # 这一路固定 15 Hz、动作块 10、延迟 0.2 秒、顺序 L7 LG R7 RG、关节 delta、夹爪绝对。
+  faktual: false
+  # faktual_selected: /path/to/meta/faktual_selected.json
+  # 默认三路都输入。0.0 是不丢。要随机丢掉某一路时再把对应项改成 0 到 1 之间的概率。
+  camera_drop_prob:
+    head: 0.0
+    left_wrist: 0.0
+    right_wrist: 0.0

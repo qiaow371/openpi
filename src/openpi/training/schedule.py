@@ -16,6 +16,9 @@ def compute_dataset_length(config: _config.TrainConfig) -> tuple[int, bool]:
     Matches training data construction for length purposes. RLDS/DROID length is
     a hardcoded approximation (see ``DroidRldsDataset.__len__``).
     """
+    from openpi.training.faktual import prepare, train_allowlist
+
+    config = prepare(config)
     data_config = config.data.create(config.assets_dirs, config.model)
     if data_config.rlds_data_dir is not None:
         dataset = _data_loader.create_rlds_dataset(
@@ -29,6 +32,9 @@ def compute_dataset_length(config: _config.TrainConfig) -> tuple[int, bool]:
     dataset = _data_loader.create_torch_dataset(
         data_config, config.model.action_horizon, config.model
     )
+    allow = train_allowlist(config)
+    if allow is not None:
+        dataset = _data_loader.FilterByEpisode(dataset, allow)
     return len(dataset), False
 
 

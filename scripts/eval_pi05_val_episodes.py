@@ -60,6 +60,7 @@ def main() -> None:
         shuffle=False,
         num_batches=args.max_batches,
         episode_allowlist=allow,
+        camera_drop=False,
     )
 
     device = torch.device("cuda:0" if torch.cuda.is_available() else "cpu")

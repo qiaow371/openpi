@@ -25,6 +25,7 @@ import openpi.shared.normalize as _normalize
 import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.roboarena_config as roboarena_config
 import openpi.training.optimizer as _optimizer
+import openpi.training.camera_drop as _camera_drop
 import openpi.training.weight_loaders as weight_loaders
 import openpi.transforms as _transforms
 
@@ -92,6 +93,9 @@ class DataConfig:
     # Action chunk step in source frames. 1 = consecutive frames.
     # 15 Hz with stride 3 reads frames 0, 3, 6, ... (5 Hz). YAML: data.frame_stride: 3
     frame_stride: int = 1
+    # Seconds from the observation to the first action in the chunk.
+    # FAKTUAL 外骨骼这一路是 0.2；关闭时是 0，时间戳和原来一致。
+    action_delay_sec: float = 0.0
 
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
@@ -105,7 +109,17 @@ class DataConfig:
     # YAML: data.subtask_repeat: {pick: 2}
     # Duplicate those anchor frames in the training index. Disk data stays one copy.
     subtask_repeat: dict[str, int] | None = None
-
+    # YAML: data.grip_peak_weight: 2
+    # Weight at the gripper-close frame. Frames outside grip_radius stay 1.
+    grip_peak_weight: float | None = 2.0
+    # YAML: data.grip_radius: 7
+    # Frames on each side of the close frame.
+    grip_radius: int | None = 7
+    # YAML: data.grip_hands: left | right | both
+    grip_hands: str | None = "both"
+    # YAML: data.grip_weight_schedule: constant | exponential
+    # exponential peaks at the close frame and is 1 at the radius. τ is the radius.
+    grip_weight_schedule: str = "exponential"
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None
     # Action space for DROID dataset.
@@ -279,6 +293,24 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
     frame_stride: int = 1
     # YAML: data.subtask_repeat: {pick: 2}
     subtask_repeat: dict[str, int] | None = None
+    # YAML: data.grip_peak_weight: 2
+    grip_peak_weight: float | None = 2.0
+    # YAML: data.grip_radius: 7
+    grip_radius: int | None = 7
+    # YAML: data.grip_hands: left | right | both
+    grip_hands: str | None = "both"
+    # YAML: data.grip_weight_schedule: constant | exponential
+    grip_weight_schedule: str = "exponential"
+    # YAML: data.camera_drop_prob. 0.0 keeps that camera. Default uses all three.
+    camera_drop_prob: dict[str, float] = dataclasses.field(default_factory=_camera_drop.default_camera_drop_prob)
+    # YAML: data.faktual: true
+    # 只训练 faktual_selected 里的 episode，并留出 10% 做验证。
+    # 验证不进 norm_stats，也不进训练。统计写到 {repo_id}/faktual/。
+    faktual: bool = False
+    # 不写时读 {repo_id}/meta/faktual_selected.json。
+    faktual_selected: str | None = None
+    faktual_val_ratio: float = 0.1
+    faktual_seed: int = 42
 
     # Repack transforms.
     repack_transforms: tyro.conf.Suppress[_transforms.Group] = dataclasses.field(
@@ -297,20 +329,53 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
     # Action keys that will be used to read the action sequence from the dataset.
     action_sequence_keys: Sequence[str] = ("action",)
 
-    @override
-    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+    def build_aloha_data_transforms(self) -> _transforms.Group:
+        """Aloha inputs, then the delta mask this factory is configured for.
+
+        ``faktual`` inserts the L7 LG R7 RG reorder and uses delta mask
+        ``(7, -1, 7, -1)`` so the tensors match the stats written under
+        ``{repo}/faktual``. The YAML ``delta_action_dims`` stay in effect
+        when ``faktual`` is false.
+        """
+        from openpi.training.faktual import (
+            DELTA_DIMS,
+            InterleaveGripperDims,
+            UndoInterleaveGripperDims,
+        )
+
         data_transforms = _transforms.Group(
             inputs=[aloha_policy.AlohaInputs(adapt_to_pi=self.adapt_to_pi)],
             outputs=[aloha_policy.AlohaOutputs(adapt_to_pi=self.adapt_to_pi)],
         )
-        if self.use_delta_joint_actions:
-            delta_action_mask = _transforms.make_bool_mask(
-                *[int(x) for x in self.delta_action_dims]
-            )
+        if self.faktual:
+            if not self.use_delta_joint_actions:
+                raise ValueError("data.faktual 要求关节 delta，不能同时关掉 use_delta_joint_actions")
             data_transforms = data_transforms.push(
-                inputs=[_transforms.DeltaActions(delta_action_mask)],
-                outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+                inputs=[InterleaveGripperDims()],
+                outputs=[UndoInterleaveGripperDims()],
             )
+            delta_dims = DELTA_DIMS
+        elif self.use_delta_joint_actions:
+            delta_dims = tuple(int(x) for x in self.delta_action_dims)
+        else:
+            return data_transforms
+        delta_action_mask = _transforms.make_bool_mask(*delta_dims)
+        return data_transforms.push(
+            inputs=[_transforms.DeltaActions(delta_action_mask)],
+            outputs=[_transforms.AbsoluteActions(delta_action_mask)],
+        )
+
+    def action_delay_sec_for_run(self) -> float:
+        from openpi.training.faktual import DELAY_SEC
+
+        return DELAY_SEC if self.faktual else 0.0
+
+    @override
+    def create(self, assets_dirs: pathlib.Path, model_config: _model.BaseModelConfig) -> DataConfig:
+        data_transforms = self.build_aloha_data_transforms()
+        probs = _camera_drop.normalize_camera_drop_prob(self.camera_drop_prob)
+        if probs:
+            data_transforms = data_transforms.push(inputs=[_camera_drop.CameraDropProb(probs)])
 
         model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
 
@@ -324,7 +389,12 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
             prompt_from_subtask=self.prompt_from_subtask,
             annotation_source=self.annotation_source,
             frame_stride=int(self.frame_stride),
+            action_delay_sec=self.action_delay_sec_for_run(),
             subtask_repeat=dict(self.subtask_repeat) if self.subtask_repeat else None,
+            grip_peak_weight=None if self.grip_peak_weight is None else float(self.grip_peak_weight),
+            grip_radius=None if self.grip_radius is None else int(self.grip_radius),
+            grip_hands=None if not self.grip_hands else str(self.grip_hands),
+            grip_weight_schedule=str(self.grip_weight_schedule or "constant"),
         )
 
 
