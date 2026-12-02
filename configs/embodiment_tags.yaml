@@ -1,0 +1,146 @@
+# 工位 embodiment tag。四个工位各用自己的 tag，不能写成同一个 new_embodiment。
+# 模型输入只有 embodiment_id。它选择 GR00T CategorySpecificMLP 的那一套权重。
+# 不读 URDF，也不读相机外参。registry_id 是这张表的编号，不是模型里的号码。
+# 动作布局按项目约定：下发换算前的 16 维逻辑弧度。
+# 外骨骼遥操作 delay_sec=0.2；推理回流 delay_sec=0。两套不要混用。
+# 2026-12-02：RM02 不再使用。原先记在 RM02 上的相机和上位机改记到 RM04。
+# embodiment_id 还没写进 Isaac-GR00T 的 _PROJECTOR_INDEX_GROUPS。这里先占未使用的号。
+
+model_input:
+  kind: embodiment_id
+  needed: true
+  max_num_embodiments: 32
+  occupied_ids: [0, 1, 2, 10, 11, 24, 25, 26, 27]
+
+action:
+  dim: 16
+  state_dim: 16
+  layout:
+    - left_arm_7
+    - right_arm_7
+    - left_gripper
+    - right_gripper
+  unit: rad
+  gripper: opening_ratio
+  teleop_delay_sec: 0.2
+  reflow_delay_sec: 0.0
+
+embodiments:
+  rm01:
+    tag: rm01
+    registry_id: 101
+    embodiment_id: 12
+    station: RM01
+    hardware_status: checked
+    robot: dual_rm75
+    action_dim: 16
+    state_dim: 16
+    color_size: [640, 480]
+    policy_cameras: [front, left, right]
+    cameras:
+      - role: left_wrist
+        model: L515
+        serial: f1480854
+        key: observation.images.cam_left
+      - role: chest
+        model: L515
+        serial: f1420947
+        key: observation.images.cam_mid
+      - role: right_wrist
+        model: L515
+        serial: f1380315
+        key: observation.images.cam_right
+    hosts:
+      - hostname: cigai20-thinkstation-p3-tower-gen-2
+        address: 10.151.46.105
+        user: cigai22
+    collect_config: infer/data_collect/config/dual_arm_gripper_2cam.yaml
+    source: AGENTS.md 机器人硬件；数采 YAML 2026-12-02 核对序列号与 640x480
+    note: >
+      2026-12-02 用户确认：这套双臂身体、3 路 L515、640×480，以及数据集 00073、00091、00108，
+      上位机是 CIGAI22（cigai22@10.151.46.105）。本机是 gpu-master（xk@10.151.43.132），不是这套身体的上位机。
+    datasets: ["00073", "00091", "00108"]
+
+  rm02:
+    tag: rm02
+    registry_id: 102
+    embodiment_id: null
+    station: RM02
+    hardware_status: unused
+    robot: unused
+    action_dim: 16
+    state_dim: 16
+    policy_cameras: []
+    cameras: []
+    hosts: []
+    note: >
+      2026-12-02 确认 RM02 不再使用。
+      2026-12-01 读到的 4 台相机和上位机改记在 rm04，不留在这个 tag 上。
+
+  rm03:
+    tag: rm03
+    registry_id: 103
+    embodiment_id: 13
+    station: RM03
+    hardware_status: checked
+    robot: dual_rm75
+    action_dim: 16
+    state_dim: 16
+    color_size: [960, 540]
+    policy_cameras: [front, left, right]
+    cameras:
+      - role: left_wrist
+        model: L515
+        serial: f1422917
+        key: observation.images.cam_left
+      - role: chest
+        model: L515
+        serial: f0263949
+        key: observation.images.cam_mid
+      - role: right_wrist
+        model: L515
+        serial: f1370871
+        key: observation.images.cam_right
+    hosts:
+      - hostname: tk-ThinkStation-P3-Tower-Gen-2
+        address: 10.151.47.86
+        user: tk
+    infer_dir: /home/tk/infer
+    collect_config: infer/data_collect/config/dual_arm_gripper_2cam_tk.yaml
+    source: AGENTS.md RM03；dual_arm_gripper_2cam_tk.yaml 2026-12-02 核对序列号与 960x540
+    datasets: ["00117", "00122", "00126", "00127", "00128", "00129", "00131", "00133", "00134", "00135", "00136"]
+
+  rm04:
+    tag: rm04
+    registry_id: 104
+    embodiment_id: 14
+    station: RM04
+    hardware_status: checked
+    robot: dual_rm75
+    action_dim: 16
+    state_dim: 16
+    policy_cameras: [front, left, right]
+    cameras:
+      - role: left_wrist
+        model: L515
+        serial: f1480039
+      - role: chest
+        model: D435i
+        serial: "262422072379"
+      - role: right_wrist
+        model: L515
+        serial: f1480792
+      - role: front
+        model: D435
+        serial: "213622071367"
+    hosts:
+      - hostname: zq123-MS-7E06
+        address: 10.151.43.193
+        user: zq123
+    infer_dir: /home/zq123/infer_new/infer
+    collect_config: /home/cigai/infer/data_collect/config/teleop_20d.yaml
+    note: >
+      2026-12-02 确认这套身体现在是 RM04。2026-12-01 17:22 曾按 RM02 读到这 4 台 RealSense，与 teleop_20d.yaml 一致。
+      训练动作仍是 16 维逻辑弧度。teleop_20d 文件名里的 20 维包没有在本仓打开核对，不写成动作维。
+      现有 π0.5 策略相机键仍是 front、left、right；正面这一路不在这三键里。
+    source: 2026-12-01 按当时的 RM02 上位机读到；2026-12-02 用户改记为 RM04

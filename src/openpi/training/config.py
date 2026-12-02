@@ -769,6 +769,20 @@ class LeRobotDROIDDataConfig(DataConfigFactory):
 
 
 @dataclasses.dataclass(frozen=True)
+class EmbodimentConfig:
+    """工位 embodiment_id。YAML: embodiment.needed。
+
+    false 时训练不读 configs/embodiment_tags.yaml。true 时按 data.repo_id
+    里的 5 位数据集编号查出 id，写回本段的 id 和 tag。π0.5 仍是一套权重。
+    """
+
+    needed: bool = False
+    tags: str = "configs/embodiment_tags.yaml"
+    id: int | None = None
+    tag: str | None = None
+
+
+@dataclasses.dataclass(frozen=True)
 class TrainConfig:
     # Name of the config. Must be unique. Will be used to reference this config.
     name: tyro.conf.Suppress[str]
@@ -875,6 +889,9 @@ class TrainConfig:
     # and the denominator, so those outputs get no gradient.
     # Time interpolation and the velocity target stay pi0.5.
     flow_loss: Literal["pi05", "groot"] = "pi05"
+
+    # YAML: embodiment.needed。false 时不读工位表。
+    embodiment: EmbodimentConfig = dataclasses.field(default_factory=EmbodimentConfig)
 
     @property
     def assets_dirs(self) -> pathlib.Path:

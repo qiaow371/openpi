@@ -89,3 +89,10 @@ data:
     right_wrist: 0.0
   # false 时不读 meta/faktual_selected.json。
   faktual: false
+
+# needed: false 时不读工位表，模型输入仍是图像、语言 token 和 state。
+# true 时按 data.repo_id 里的 5 位数据集编号，从 tags 查出 embodiment_id。
+# π0.5 仍是一套权重，这个 id 不切换网络层。
+embodiment:
+  needed: false
+  tags: configs/embodiment_tags.yaml

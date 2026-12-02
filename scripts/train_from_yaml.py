@@ -21,6 +21,7 @@ except ImportError as exc:  # pragma: no cover
     raise SystemExit("错误: 需要 PyYAML（pip install pyyaml）") from exc
 
 import openpi.training.config as _config
+import openpi.training.embodiment as _embodiment
 import openpi.training.schedule as _schedule
 import openpi.training.train_log as _train_log
 
@@ -67,6 +68,11 @@ def load_train_config(yaml_path: Path) -> tuple[_config.TrainConfig, str]:
     base = _config.get_config(str(config_name))
     overrides = {k: v for k, v in raw.items() if k not in META_KEYS}
     merged = _merge_dataclass(base, overrides)
+    repo_root = Path(__file__).resolve().parents[1]
+    try:
+        merged = _embodiment.resolve_train_embodiment(merged, repo_root=repo_root)
+    except ValueError as exc:
+        raise SystemExit(f"错误: {exc}") from exc
     return merged, framework
 
 
@@ -136,6 +142,10 @@ def main() -> None:
     print(f"prompt_from_subtask: {prompt_sub}")
     print(f"trainable_modules:   {getattr(cfg, 'trainable_modules', 'all')}")
     print(f"flow_loss:           {getattr(cfg, 'flow_loss', 'pi05')}")
+    emb = cfg.embodiment
+    print(f"embodiment.needed:   {emb.needed}")
+    if emb.needed:
+        print(f"embodiment:          {emb.tag} id={emb.id}")
     stage2 = getattr(cfg, "stage2_trainable_modules", None)
     if stage2:
         step = getattr(cfg, "stage2_start_step", None)
