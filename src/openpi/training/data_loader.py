@@ -384,6 +384,23 @@ def create_torch_dataset(
         target_fps=target_fps,
     )
     dataset = install_episode_frame_cache(dataset)
+    if bool(getattr(data_config, "use_visual_memory", False)) or bool(
+        getattr(data_config, "use_proprioceptive_memory", False)
+    ):
+        from openpi.training.mem_history import MemoryFrames
+
+        dataset = MemoryFrames(
+            dataset,
+            frames=int(getattr(data_config, "memory_frames", 6) or 6),
+            stride_sec=float(getattr(data_config, "memory_stride_sec", 1.0) or 1.0),
+        )
+        logging.info(
+            "memory frames=%s stride=%s source frames (%.3fs) at source_fps=%s",
+            dataset.frames,
+            dataset.stride,
+            dataset.stride / dataset.fps,
+            dataset.fps,
+        )
     raw_dataset = dataset
     dataset = _apply_episode_split(dataset, data_config, split)
     # Keep every in-episode frame, including the tail. LeRobot clips an action
@@ -1231,7 +1248,22 @@ class DataLoaderImpl(DataLoader):
             self._debug_loss_cats = _unpack_loss_cats(batch, self._data_config)
             reward = batch.pop("reward_weight", None) if isinstance(batch, dict) else None
             token = set_batch_reward(reward)
+            mem_token = None
+            if isinstance(batch, dict) and (
+                "image_history" in batch or "state_history" in batch
+            ):
+                from openpi.models_pytorch.mem_attach import set_batch
+
+                mem_token = set_batch(
+                    batch.pop("image_history", None),
+                    batch.pop("state_history", None),
+                    batch.pop("state_history_mask", None),
+                )
             try:
                 yield _model.Observation.from_dict(batch), batch["actions"]
             finally:
                 reset_batch_reward(token)
+                if mem_token is not None:
+                    from openpi.models_pytorch.mem_attach import reset_batch
+
+                    reset_batch(mem_token)

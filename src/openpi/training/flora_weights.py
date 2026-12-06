@@ -882,7 +882,8 @@ def unwrap_index_chain(dataset):
         elif name == "IndexedSubset":
             chain.append(list(node._indices))
             node = node._dataset
-            return node, chain
+        elif name == "MemoryFrames":
+            node = node._dataset
         else:
             return node, chain
     raise RuntimeError("dataset wrappers are nested too deeply")

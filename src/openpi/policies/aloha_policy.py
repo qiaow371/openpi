@@ -306,6 +306,14 @@ class AlohaInputs(transforms.DataTransformFn):
             inputs["annotation"] = data["annotation"]
         if "annotation_steps" in data:
             inputs["annotation_steps"] = data["annotation_steps"]
+        if "reward_weight" in data:
+            inputs["reward_weight"] = np.asarray(data["reward_weight"], dtype=np.float32)
+        if "state_history" in data:
+            inputs["state_history"] = np.asarray(data["state_history"], dtype=np.float32)
+        if "state_history_mask" in data:
+            inputs["state_history_mask"] = np.asarray(data["state_history_mask"], dtype=bool)
+        if "image_history" in data:
+            inputs["image_history"] = data["image_history"]
 
         return inputs
 

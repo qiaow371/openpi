@@ -259,7 +259,7 @@ class RepackTransform(DataTransformFn):
         result = jax.tree.map(get_value, self.structure)
         # Keep language/CE fields that the LeRobot sample already has; the
         # structure map usually only lists images/state/actions.
-        for k in ("prompt", "subtask", "task", "episode_index", "frame_index", "ep_part", "annotation", "annotation_steps"):
+        for k in ("prompt", "subtask", "task", "episode_index", "frame_index", "ep_part", "annotation", "annotation_steps", "reward_weight"):
             if k in data and k not in result:
                 result[k] = data[k]
         return result
@@ -291,12 +291,17 @@ class Normalize(DataTransformFn):
         if self.norm_stats is None:
             return data
 
-        return apply_tree(
+        data = apply_tree(
             data,
             self.norm_stats,
             self._normalize_quantile if self.use_quantiles else self._normalize,
             strict=self.strict,
         )
+        stats = None if self.norm_stats is None else self.norm_stats.get("state")
+        if stats is not None and "state_history" in data:
+            fn = self._normalize_quantile if self.use_quantiles else self._normalize
+            data["state_history"] = fn(data["state_history"], stats)
+        return data
 
     def _normalize(self, x, stats: NormStats):
         x = np.asarray(x)
@@ -354,6 +359,37 @@ class Unnormalize(DataTransformFn):
         return (x + 1.0) / 2.0 * (q99 - q01 + 1e-6) + q01
 
 
+def _resize_memory_video(value, height: int, width: int):
+    """Resize (T,C,H,W) to (T,C,height,width) in [-1, 1].
+
+    The shared PIL resizer takes uint8 HWC. Memory frames arrive as float
+    CHW in [0, 1] from the video decoder. The memory encoder reads [-1, 1].
+    """
+    import torch
+
+    if isinstance(value, torch.Tensor):
+        frames = value.detach().cpu().numpy()
+    else:
+        frames = np.asarray(value)
+    if frames.ndim != 4:
+        raise ValueError(f"memory video must be (T,C,H,W), got {frames.shape}")
+    if frames.shape[1] != 3:
+        raise ValueError(f"memory video channel axis is not 1, got {frames.shape}")
+    resized_frames = []
+    for frame in frames:
+        hwc = np.transpose(frame, (1, 2, 0))
+        if hwc.dtype != np.uint8:
+            hwc = hwc.astype(np.float32)
+            if float(np.min(hwc)) < 0.0:
+                hwc = (hwc + 1.0) / 2.0
+            hwc = np.clip(hwc, 0.0, 1.0)
+            hwc = np.round(hwc * 255.0).astype(np.uint8)
+        resized = np.asarray(image_tools.resize_with_pad(hwc, height, width))
+        chw = np.transpose(resized, (2, 0, 1)).astype(np.float32) / 255.0
+        resized_frames.append(chw * 2.0 - 1.0)
+    return np.stack(resized_frames, axis=0)
+
+
 @dataclasses.dataclass(frozen=True)
 class ResizeImages(DataTransformFn):
     height: int
@@ -361,6 +397,11 @@ class ResizeImages(DataTransformFn):
 
     def __call__(self, data: DataDict) -> DataDict:
         data["image"] = {k: image_tools.resize_with_pad(v, self.height, self.width) for k, v in data["image"].items()}
+        history = data.get("image_history")
+        if history:
+            data["image_history"] = {
+                key: _resize_memory_video(value, self.height, self.width) for key, value in history.items()
+            }
         return data
 
 
@@ -422,7 +463,7 @@ class ReorderActionDims(DataTransformFn):
     def __call__(self, data: DataDict) -> DataDict:
         idx = np.asarray(self.perm, dtype=np.int64)
         n = int(idx.shape[0])
-        for key in ("state", "actions"):
+        for key in ("state", "actions", "state_history"):
             if key not in data:
                 continue
             arr = np.asarray(data[key])
@@ -722,12 +763,13 @@ class RelativePoseStateInputs(DataTransformFn):
 class TokenizePrompt(DataTransformFn):
     tokenizer: _tokenizer.PaligemmaTokenizer
     discrete_state_input: bool = False
+    omit_discrete_state: bool = False
 
     def __call__(self, data: DataDict) -> DataDict:
         if (prompt := data.pop("prompt", None)) is None:
             raise ValueError("Prompt is required")
 
-        if self.discrete_state_input:
+        if self.discrete_state_input and not self.omit_discrete_state:
             if (state := data.get("state", None)) is None:
                 raise ValueError("State is required.")
         else:
@@ -738,8 +780,25 @@ class TokenizePrompt(DataTransformFn):
         if not str(data.get("task") or "").strip():
             data["task"] = str(prompt)
 
-        tokens, token_masks = self.tokenizer.tokenize(prompt, state)
+        if self.omit_discrete_state:
+            tokens, token_masks = _tokenize_task_only(self.tokenizer, prompt)
+        else:
+            tokens, token_masks = self.tokenizer.tokenize(prompt, state)
         return {**data, "tokenized_prompt": tokens, "tokenized_prompt_mask": token_masks}
+
+
+def _tokenize_task_only(tokenizer, prompt: str):
+    cleaned = prompt.strip().replace("_", " ").replace("\n", " ")
+    full = f"Task: {cleaned};\nAction: "
+    tokens = tokenizer._tokenizer.encode(full, add_bos=True)
+    max_len = int(tokenizer._max_len)
+    if len(tokens) < max_len:
+        mask = [True] * len(tokens) + [False] * (max_len - len(tokens))
+        tokens = tokens + [False] * (max_len - len(tokens))
+    else:
+        tokens = tokens[:max_len]
+        mask = [True] * max_len
+    return np.asarray(tokens), np.asarray(mask)
 
 
 @dataclasses.dataclass(frozen=True)
@@ -866,6 +925,8 @@ class PadStatesAndActions(DataTransformFn):
         data["state"] = pad_to_dim(data["state"], self.model_action_dim, axis=-1)
         if "actions" in data:
             data["actions"] = pad_to_dim(data["actions"], self.model_action_dim, axis=-1)
+        if "state_history" in data:
+            data["state_history"] = pad_to_dim(data["state_history"], self.model_action_dim, axis=-1)
         return data
 
 

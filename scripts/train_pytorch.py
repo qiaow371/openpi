@@ -568,7 +568,7 @@ def log_memory_usage(device, step, phase="unknown"):
 # 训练照样跑、train loss 照样降到 1e-3，只有真机评估才发现（华为效果差的根因）。
 # 因此把容错收紧：缺失 key 只允许白名单，且基座必须真的含动作专家。
 
-_BASE_MISSING_ALLOWLIST = ("language_model.embed_tokens.weight",)
+_BASE_MISSING_ALLOWLIST = ("language_model.embed_tokens.weight", "proprio_history_proj.")
 _BASE_REQUIRED_PREFIXES = (
     "paligemma_with_expert.gemma_expert.",  # 动作专家主干
     "action_in_proj.",  # 动作/状态输入投影
@@ -2382,6 +2382,24 @@ def train_loop(config: _config.TrainConfig):
         object.__setattr__(model_cfg, "dtype", config.pytorch_training_precision)
 
     model = openpi.models_pytorch.pi0_pytorch.PI0Pytorch(model_cfg).to(device)
+    if bool(getattr(data_config, "use_visual_memory", False)) or bool(
+        getattr(data_config, "use_proprioceptive_memory", False)
+    ):
+        from openpi.models_pytorch.mem_attach import attach_memory
+
+        attach_memory(
+            model,
+            visual=bool(data_config.use_visual_memory),
+            proprio=bool(data_config.use_proprioceptive_memory),
+            temporal_attention_every=int(data_config.temporal_attention_every),
+            max_state_dim=int(model_cfg.action_dim),
+        )
+        logging.info(
+            "attached memory visual=%s proprio=%s every=%s",
+            data_config.use_visual_memory,
+            data_config.use_proprioceptive_memory,
+            data_config.temporal_attention_every,
+        )
 
     if hasattr(model, "gradient_checkpointing_enable"):
         enable_gradient_checkpointing = True
@@ -2578,6 +2596,13 @@ def train_loop(config: _config.TrainConfig):
             # Log memory usage after backward pass
             if global_step < 5 and is_main and torch.cuda.is_available():
                 log_memory_usage(device, global_step, "after_backward")
+            if global_step == 0 and is_main:
+                raw_model = model.module if hasattr(model, "module") else model
+                proj = getattr(raw_model, "proprio_history_proj", None)
+                if proj is not None and proj.weight.grad is not None:
+                    logging.info("SMOKE proprio_grad_norm=%.6f", float(proj.weight.grad.detach().float().norm()))
+                elif proj is not None:
+                    logging.info("SMOKE proprio_grad_norm=missing")
 
             # Gradient clipping
             trainable_params = [p for p in model.parameters() if p.requires_grad]

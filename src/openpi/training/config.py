@@ -124,6 +124,12 @@ class DataConfig:
     # Obs at t, action[0] at t+round(action_delay_sec*fps). 0.2s @ 15 Hz = 3.
     # YAML: data.action_delay_sec: 0.2. Set 0 to keep same-timestamp pairing.
     action_delay_sec: float = 0.2
+    # MEM short-horizon memory. Stride is 1 second of the dataset fps, not target_fps.
+    use_visual_memory: bool = False
+    use_proprioceptive_memory: bool = False
+    memory_frames: int = 6
+    memory_stride_sec: float = 1.0
+    temporal_attention_every: int = 4
 
     # If true, will use the LeRobot dataset task to define the prompt.
     prompt_from_task: bool = False
@@ -154,6 +160,8 @@ class ModelTransformFactory(GroupFactory):
 
     # If provided, will determine the default prompt that be used by the model.
     default_prompt: str | None = None
+    # Proprioceptive memory replaces the discretized state text.
+    omit_discrete_state: bool = False
 
     def __call__(self, model_config: _model.BaseModelConfig) -> _transforms.Group:
         match model_config.model_type:
@@ -177,6 +185,7 @@ class ModelTransformFactory(GroupFactory):
                         _transforms.TokenizePrompt(
                             _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
                             discrete_state_input=model_config.discrete_state_input,
+                            omit_discrete_state=self.omit_discrete_state,
                         ),
                         _transforms.PadStatesAndActions(model_config.action_dim),
                     ],
@@ -342,6 +351,11 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
     target_fps: float | None = None
     # YAML: data.action_delay_sec. 15 Hz: 0.1s → 2 frames, 0.2s → 3.
     action_delay_sec: float = 0.2
+    use_visual_memory: bool = False
+    use_proprioceptive_memory: bool = False
+    memory_frames: int = 6
+    memory_stride_sec: float = 1.0
+    temporal_attention_every: int = 4
     # YAML: data.val_ratio: 0.1  is 9:1 train:val. data.val_seed must match episode_split.json.
     val_ratio: float = 0.0
     val_seed: int = 42
@@ -399,16 +413,20 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
                 inputs=[aloha_policy.AlohaInputs(adapt_to_pi=self.adapt_to_pi)],
                 outputs=[aloha_policy.AlohaOutputs(adapt_to_pi=self.adapt_to_pi)],
             )
+            repack_body = {
+                "images": images,
+                "state": "observation.state",
+                "actions": "action",
+            }
+            if self.use_visual_memory or self.use_proprioceptive_memory:
+                repack_body["state_history"] = "observation.state_history"
+                repack_body["state_history_mask"] = "observation.state_history_mask"
+            if self.use_visual_memory:
+                repack_body["image_history"] = {
+                    slot: f"mem/{key}" for slot, key in images.items()
+                }
             repack_transforms = _transforms.Group(
-                inputs=[
-                    _transforms.RepackTransform(
-                        {
-                            "images": images,
-                            "state": "observation.state",
-                            "actions": "action",
-                        }
-                    )
-                ]
+                inputs=[_transforms.RepackTransform(repack_body)]
             )
         else:
             repack_transforms = self.repack_transforms
@@ -447,7 +465,10 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
                 outputs=[_transforms.AbsoluteActions(delta_action_mask)],
             )
 
-        model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+        model_transforms = ModelTransformFactory(
+            default_prompt=self.default_prompt,
+            omit_discrete_state=bool(self.use_proprioceptive_memory),
+        )(model_config)
 
         probs = _camera_drop.normalize_camera_drop_prob(
             self.camera_drop_prob,
@@ -482,6 +503,11 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
             release_right_radius=None if self.release_right_radius is None else int(self.release_right_radius),
             release_left_plateau=None if self.release_left_plateau is None else int(self.release_left_plateau),
             release_right_plateau=None if self.release_right_plateau is None else int(self.release_right_plateau),
+            use_visual_memory=bool(self.use_visual_memory),
+            use_proprioceptive_memory=bool(self.use_proprioceptive_memory),
+            memory_frames=int(self.memory_frames),
+            memory_stride_sec=float(self.memory_stride_sec),
+            temporal_attention_every=int(self.temporal_attention_every),
         )
 
 
