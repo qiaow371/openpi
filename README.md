@@ -1,3 +1,5 @@
+**江算 C 的 00108 RGB、左腕深度与双腕力矩训练** · [实验配置、环境与入口](examples/rgb_left_depth_ft_00108/README.md)
+
 # openpi-agilex
 
 Openpi holds open-source models and packages for robotics, published by the [Physical Intelligence team](https://www.physicalintelligence.company/). This repository contains the AgileX Robotics distribution of openpi, tailored for integration with our hardware. If you need more technical details, please refer to the [original repo](https://github.com/Physical-Intelligence/openpi).
