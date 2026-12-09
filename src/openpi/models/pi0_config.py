@@ -54,6 +54,16 @@ class Pi0Config(_model.BaseModelConfig):
     force6d_hidden_dim: int = 32  # Hidden dimension in Force6DEncoder MLP
     force6d_num_layers: int = 2  # Number of MLP layers in Force6DEncoder
 
+    # FAST token cross-entropy on PaliGemma. The flow-matching prefix stays the task sentence.
+    fast_ce: bool = False
+    fast_only: bool = False
+    fast_ce_weight: float = 0.01
+    fast_max_len: int = 512
+    fast_tokenizer_path: str = "/workspace/openpi/pretrained/fast"
+    # Flow-matching prefix KV is detached before the action expert.
+    # FAST cross-entropy still updates PaliGemma on its own forward.
+    fm_detach_vlm: bool = False
+
     def __post_init__(self):
         if self.max_token_len is None:
             object.__setattr__(self, "max_token_len", 200 if self.pi05 else 48)

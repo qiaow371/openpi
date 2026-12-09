@@ -1,7 +1,6 @@
 from collections.abc import Iterator, Sequence
 import json
 import logging
-import math
 import multiprocessing
 import os
 import pathlib
@@ -20,7 +19,6 @@ import torch
 import openpi.models.model as _model
 import openpi.training.config as _config
 from openpi.training.droid_rlds_dataset import DroidRldsDataset
-from openpi.training.episode_frame_cache import install_episode_frame_cache
 import openpi.transforms as _transforms
 
 T_co = TypeVar("T_co", covariant=True)
@@ -82,6 +80,195 @@ class IndexedSubset(Dataset[T_co]):
 
     def __len__(self) -> int:
         return len(self._indices)
+
+
+class CachedCurrentFrameDataset(Dataset):
+    """Use the verified 224px RGB cache for the current observation.
+
+    Reconstruct the tabular fields exactly as LeRobotDataset.__getitem__ does;
+    only its video decode is replaced. This wrapper lives in the copied KEMO
+    tree and leaves LeRobot and upstream OpenPI sources untouched.
+    """
+
+    _camera_order = ("observation.images.front", "observation.images.left", "observation.images.right")
+
+    def __init__(self, dataset):
+        if dataset.meta.image_keys or dataset.image_transforms is not None:
+            raise ValueError("KEMO cached current frames require video-only data without raw image transforms")
+        if set(dataset.meta.video_keys) != set(self._camera_order):
+            raise ValueError(f"KEMO cache camera set mismatch: {dataset.meta.video_keys}")
+        self._dataset = dataset
+        self.hf_dataset = dataset.hf_dataset
+
+    def __getattr__(self, name):
+        # Multiprocessing unpickles the wrapper before restoring _dataset;
+        # using self._dataset here would recursively call __getattr__.
+        inner = self.__dict__.get("_dataset")
+        if inner is None:
+            raise AttributeError(name)
+        return getattr(inner, name)
+
+    def __len__(self):
+        return len(self._dataset)
+
+    def __getitem__(self, idx):
+        raw = self._dataset
+        item = raw.hf_dataset[idx]
+        episode = int(item["episode_index"].item())
+        frame = int(item["frame_index"].item())
+        if raw.delta_indices is not None:
+            query_indices, padding = raw._get_query_indices(idx, episode)
+            item = {**item, **padding, **raw._query_hf_dataset(query_indices)}
+        path = raw.root / "kemo_rgb_224_cache" / f"episode_{episode:06d}.npy"
+        cache = np.load(path, mmap_mode="r")
+        for view, key in enumerate(self._camera_order):
+            # LeRobot PyAV returns float32 CHW in [0,1]. The cache has already
+            # passed the same resize_with_pad used by AlohaInputs.
+            image = np.asarray(cache[frame, view]).copy()
+            item[key] = torch.from_numpy(image).float().div(255.0)
+        item["task"] = raw.meta.tasks[int(item["task_index"].item())]
+        return item
+
+
+class KemoHistoryDataset(Dataset):
+    """Fetch previous observations after the same repack and normalization.
+
+    A raw row map is built once from the wrapped LeRobot dataset. Previous
+    positions are selected only inside the current episode and split.
+    """
+
+    def __init__(self, dataset: Dataset, length: int = 8, *, norm_stats=None, video_keys=None):
+        self._dataset = dataset
+        self.length = length
+        self._fast = os.environ.get("KEMO_FAST_HISTORY", "0") == "1"
+        self._rgb_cache = os.environ.get("KEMO_RGB_CACHE", "0") == "1"
+        self._norm_stats = norm_stats
+        self._video_keys = video_keys
+        raw = dataset
+        maps = []
+        while not hasattr(raw, "hf_dataset"):
+            idx = getattr(raw, "_idxs", getattr(raw, "_indices", None))
+            if idx is not None:
+                maps.append(idx)
+            raw = getattr(raw, "_dataset", None)
+            if raw is None:
+                raise ValueError("KEMO requires indexed LeRobot metadata")
+        raw_indices = []
+        for i in range(len(dataset)):
+            j = i
+            for mapping in maps:
+                j = int(mapping[j])
+            raw_indices.append(j)
+        self._raw = raw
+        self._raw_indices = raw_indices
+        ep = np.asarray(raw.hf_dataset["episode_index"])
+        fr = np.asarray(raw.hf_dataset["frame_index"])
+        self._episode = ep[raw_indices]
+        self._frame = fr[raw_indices]
+        self._history = []
+        self._eligible = []
+        episode_end = {}
+        for episode, frame in zip(self._episode, self._frame, strict=True):
+            key = int(episode)
+            episode_end[key] = max(episode_end.get(key, -1), int(frame))
+        within = {}
+        for i, (episode, frame) in enumerate(zip(self._episode, self._frame, strict=True)):
+            key = int(episode)
+            earlier = within.setdefault(key, [])
+            if earlier and int(frame) <= int(self._frame[earlier[-1]]):
+                raise ValueError(f"KEMO episode {key} frame order {self._frame[earlier[-1]]} -> {frame} at index {i} raw={raw_indices[i]}")
+            earlier.append(i)
+            self._history.append(tuple(earlier[-length:]))
+            if int(frame) + 12 <= episode_end[key]:
+                self._eligible.append(i)
+        if not self._eligible:
+            raise ValueError("KEMO dataset has no complete 10-step action chunks")
+
+    def __len__(self):
+        return len(self._eligible)
+
+    def __getitem__(self, index):
+        i = self._eligible[index.__index__()]
+        sample = self._dataset[i]
+        positions = self._history[i]
+        if self._fast:
+            images, states, valid = self._fast_history(i, sample, positions)
+            return {**sample, "memory_images": images, "memory_states": states,
+                    "memory_valid": valid,
+                    "kemo_episode_index": torch.tensor(int(self._episode[i])),
+                    "kemo_frame_index": torch.tensor(int(self._frame[i]))}
+        frames = [self._dataset[j] for j in positions[:-1]] + [sample]
+        pad = self.length - len(frames)
+        frames = [frames[0]] * pad + frames
+        images = []
+        states = []
+        keys = tuple(sample["image"])
+        for frame in frames:
+            views = []
+            for key in keys:
+                image = torch.as_tensor(np.asarray(frame["image"][key]))
+                if image.ndim != 3:
+                    raise ValueError("memory image must have 3 dimensions")
+                if image.shape[-1] == 3:
+                    image = image.permute(2, 0, 1)
+                if image.dtype == torch.uint8:
+                    image = image.float().div(127.5).sub(1.0)
+                views.append(image)
+            images.append(torch.stack(views))
+            states.append(torch.as_tensor(np.asarray(frame["state"]), dtype=torch.float32))
+        return {
+            **sample,
+            "memory_images": torch.stack(images),
+            "memory_states": torch.stack(states),
+            "memory_valid": torch.tensor([False] * pad + [True] * (self.length - pad)),
+            "kemo_episode_index": torch.tensor(int(self._episode[i])),
+            "kemo_frame_index": torch.tensor(int(self._frame[i])),
+        }
+
+    def _fast_history(self, i, sample, positions):
+        from lerobot.datasets.video_utils import decode_video_frames
+        from openpi_client.image_tools import resize_with_pad
+        if self._norm_stats is None or not self._video_keys:
+            raise ValueError("fast KEMO history requires training stats and video mapping")
+        pad = self.length - len(positions)
+        previous = positions[:-1]
+        ep = int(self._episode[i])
+        timestamps = [float(self._frame[j]) / float(self._raw.fps) for j in previous]
+        views = []
+        for model_key, video_key in self._video_keys.items():
+            current = torch.as_tensor(np.asarray(sample["image"][model_key]))
+            if current.shape[-1] == 3:
+                current = current.permute(2, 0, 1)
+            current = current.float().div(127.5).sub(1.0) if current.dtype == torch.uint8 else current.float()
+            if previous:
+                cache_path = self._raw.root / "kemo_rgb_224_cache" / f"episode_{ep:06d}.npy"
+                if self._rgb_cache and cache_path.exists():
+                    camera_order = ("observation.images.front", "observation.images.left", "observation.images.right")
+                    cache = np.load(cache_path, mmap_mode="r")
+                    indices = [int(self._frame[j]) for j in previous]
+                    rgb = np.asarray(cache[indices, camera_order.index(video_key)]).copy()
+                    earlier = torch.from_numpy(rgb).float().div(127.5).sub(1.0)
+                else:
+                    path = self._raw.root / self._raw.meta.get_video_file_path(ep, video_key)
+                    decoded = decode_video_frames(path, timestamps, self._raw.tolerance_s,
+                                                  self._raw.video_backend, fps=self._raw.fps)
+                    rgb = decoded.mul(255).round().clamp(0, 255).byte().permute(0, 2, 3, 1).numpy()
+                    resized = resize_with_pad(rgb, current.shape[-2], current.shape[-1])
+                    earlier = torch.as_tensor(np.asarray(resized)).permute(0, 3, 1, 2).float().div(127.5).sub(1.0)
+                full = torch.cat([earlier, current[None]], dim=0)
+            else:
+                full = current[None]
+            views.append(torch.cat([full[:1].expand(pad, -1, -1, -1), full], dim=0))
+        images = torch.stack(views, dim=1)
+        states = []
+        stats = self._norm_stats["state"]
+        order = np.asarray(_transforms.TONG_TO_INTERLEAVED)
+        for j in ([positions[0]] * pad + list(positions)):
+            raw_state = np.asarray(self._raw.hf_dataset[self._raw_indices[j]]["observation.state"], dtype=np.float32)
+            ordered = raw_state[order]
+            normal = (ordered - stats.q01) / (stats.q99 - stats.q01 + 1e-6) * 2 - 1
+            states.append(torch.nn.functional.pad(torch.as_tensor(normal, dtype=torch.float32), (0, 16)))
+        return images, torch.stack(states), torch.tensor([False] * pad + [True] * len(positions))
 
 
 class IterableTransformedDataset(IterableDataset[T_co]):
@@ -202,131 +389,8 @@ def inspect_subtask_sidecar(repo_id: str | None) -> dict:
     return out
 
 
-
-def _episode_index_list(dataset) -> list[int]:
-    """Episode id per dataset index.
-
-    With target_fps, dataset length is the downsampled count and
-    ``_sample_indices`` maps those positions back to native hf rows.
-    """
-    hf = getattr(dataset, "hf_dataset", None)
-    if hf is None:
-        raise TypeError("episode split needs a LeRobot dataset with hf_dataset")
-    column = hf["episode_index"]
-    if hasattr(column, "to_pylist"):
-        values = column.to_pylist()
-    else:
-        values = list(column)
-    sample_indices = getattr(dataset, "_sample_indices", None)
-    if sample_indices is not None:
-        try:
-            picked = [int(values[int(i)]) for i in sample_indices]
-        except IndexError as exc:
-            raise RuntimeError(
-                f"target_fps sample index outside episode_index length {len(values)}"
-            ) from exc
-        if len(picked) != len(dataset):
-            raise RuntimeError(
-                f"target_fps kept {len(picked)} rows but dataset length is {len(dataset)}"
-            )
-        return picked
-    if len(values) != len(dataset):
-        raise RuntimeError(
-            f"episode_index length {len(values)} != dataset length {len(dataset)}; "
-            "val split could not see the downsampled index map"
-        )
-    return [int(v) for v in values]
-
-def load_episode_split(repo_id: str, val_ratio: float, seed: int) -> tuple[set[int], set[int]]:
-    """Read <repo>/meta/episode_split.json. Ratio and seed must match the file."""
-    meta = lerobot_dataset.LeRobotDatasetMetadata(repo_id)
-    path = pathlib.Path(meta.root) / "meta" / "episode_split.json"
-    if not path.is_file():
-        raise FileNotFoundError(
-            f"data.val_ratio={val_ratio} requires {path}. Write train_episodes and val_episodes first."
-        )
-    spec = json.loads(path.read_text(encoding="utf-8"))
-    file_ratio = float(spec["val_ratio"])
-    file_seed = int(spec["seed"])
-    if abs(file_ratio - float(val_ratio)) > 1e-9 or file_seed != int(seed):
-        raise ValueError(
-            f"{path} is val_ratio={file_ratio} seed={file_seed}, config asks val_ratio={val_ratio} seed={seed}"
-        )
-    train_ids = {int(x) for x in spec["train_episodes"]}
-    val_ids = {int(x) for x in spec["val_episodes"]}
-    if not train_ids or not val_ids:
-        raise ValueError(f"{path} has an empty train or val episode list")
-    overlap = train_ids & val_ids
-    if overlap:
-        raise ValueError(f"{path} train/val overlap, e.g. {sorted(overlap)[:8]}")
-    return train_ids, val_ids
-
-
-def _apply_episode_split(dataset, data_config: _config.DataConfig, split: str):
-    ratio = float(getattr(data_config, "val_ratio", 0.0) or 0.0)  # yaml data.val_ratio; 0 trains every episode
-    if ratio <= 0 or split not in {"train", "val"}:
-        return dataset
-    if ratio >= 1:
-        raise ValueError(f"data.val_ratio must be in (0, 1), got {ratio}")
-    seed = int(getattr(data_config, "val_seed", 42))
-    train_ids, val_ids = load_episode_split(data_config.repo_id, ratio, seed)
-    allow = train_ids if split == "train" else val_ids
-    episodes = _episode_index_list(dataset)
-    present = set(episodes)
-    missing = allow - present
-    if missing:
-        raise ValueError(f"split={split} missing {len(missing)} episodes, e.g. {sorted(missing)[:8]}")
-    indices = [i for i, ep in enumerate(episodes) if ep in allow]
-    if not indices:
-        raise ValueError(f"split={split} selected 0 frames")
-    logging.info(
-        "episode split=%s keep %s/%s frames from %s episodes (val_ratio=%s seed=%s train=%s val=%s)",
-        split,
-        len(indices),
-        len(episodes),
-        len(allow),
-        ratio,
-        seed,
-        len(train_ids),
-        len(val_ids),
-    )
-    return IndexedSubset(dataset, indices)
-
-
-def epoch_batches_for_split(config: _config.TrainConfig, split: str, world_size: int) -> int:
-    """Batches per rank for one pass, matching DistributedSampler(drop_last=True) and DataLoader(drop_last=True)."""
-    data_config = config.data.create(config.assets_dirs, config.model)
-    dataset = create_torch_dataset(
-        data_config, config.model.action_horizon, config.model, split=split
-    )
-    n = len(dataset)
-    world = max(1, int(world_size))
-    local_bs = config.batch_size // world
-    if world > 1 and n % world != 0:
-        per_rank = math.floor((n - world) / world)
-    else:
-        per_rank = n // world
-    batches = per_rank // local_bs
-    logging.info(
-        "split=%s frames=%s world=%s per_rank=%s local_batch=%s batches=%s",
-        split,
-        n,
-        world,
-        per_rank,
-        local_bs,
-        batches,
-    )
-    if batches < 1:
-        raise ValueError(f"split={split} has no full batch: frames={n} world={world} local_batch={local_bs}")
-    return batches
-
-
 def create_torch_dataset(
-    data_config: _config.DataConfig,
-    action_horizon: int,
-    model_config: _model.BaseModelConfig,
-    *,
-    split: str = "train",
+    data_config: _config.DataConfig, action_horizon: int, model_config: _model.BaseModelConfig
 ) -> Dataset:
     """Create a dataset for training."""
     repo_id = data_config.repo_id
@@ -339,84 +403,48 @@ def create_torch_dataset(
     stride = int(getattr(data_config, "frame_stride", 1))
     if stride < 1:
         raise ValueError(f"data.frame_stride must be >= 1, got {stride}")
-    source_fps = float(dataset_meta.fps)
-    raw_target = getattr(data_config, "target_fps", None)
-    if raw_target is not None:
-        target_fps = float(raw_target)
-    elif stride > 1:
-        target_fps = source_fps / float(stride)
-    else:
-        target_fps = None
-    if target_fps is not None and target_fps <= 0:
-        raise ValueError(f"data.target_fps must be > 0, got {target_fps}")
-    if target_fps is not None and abs(target_fps - source_fps) < 1e-9:
-        target_fps = None
-    effective_fps = float(target_fps) if target_fps is not None else source_fps
+    fps = float(dataset_meta.fps)
+    if stride != 1:
+        logging.info(
+            "frame_stride=%s on fps=%s: keep frame_index %% %s == 0; "
+            "action chunk frames 0,%s,%s,...",
+            stride,
+            fps,
+            stride,
+            stride,
+            stride * 2,
+        )
     raw_delay = getattr(data_config, "action_delay_sec", 0.2)
     delay_sec = 0.2 if raw_delay is None else float(raw_delay)
     if delay_sec < 0:
         raise ValueError(f"data.action_delay_sec must be >= 0, got {delay_sec}")
-    delay_steps = int(round(delay_sec * effective_fps))
-    if not math.isclose(delay_steps / effective_fps, delay_sec, rel_tol=0, abs_tol=1e-9):
-        raise ValueError("Action delay is not exactly representable at effective FPS")
+    delay_steps = int(round(delay_sec * fps))
     logging.info(
         "action_delay_sec=%s fps=%s -> %s steps; obs at t, action[0] at t+%s",
         delay_sec,
-        effective_fps,
+        fps,
         delay_steps,
         delay_steps,
     )
-    if target_fps is not None:
-        logging.info(
-            "target_fps=%s on source_fps=%s: sample k → source round(k*%s/%s); "
-            "action chunk at target rate",
-            target_fps,
-            source_fps,
-            source_fps,
-            target_fps,
-        )
     dataset = lerobot_dataset.LeRobotDataset(
         data_config.repo_id,
         delta_timestamps={
-            key: [(t + delay_steps) / effective_fps for t in range(action_horizon)]
+            key: [(t * stride + delay_steps) / fps for t in range(action_horizon)]
             for key in data_config.action_sequence_keys
         },
-        target_fps=target_fps,
     )
-    dataset = install_episode_frame_cache(dataset)
-    raw_dataset = dataset
-    dataset = _apply_episode_split(dataset, data_config, split)
-    # Keep every in-episode frame, including the tail. LeRobot clips an action
-    # index past the episode to the last frame and sets action_is_pad. The
-    # image and state stay on this frame, so the tail RGB is a training input.
-    if action_horizon != 10 or not math.isclose(delay_sec, 0.2, abs_tol=1e-9):
-        raise ValueError("rm03 PI0.5 requires horizon=10 and delay=+0.2s")
-    eps = _episode_index_list(raw_dataset)
-    frames = list(raw_dataset.hf_dataset["frame_index"])
-    samples = getattr(raw_dataset, "_sample_indices", None)
-    if samples is not None:
-        frames = [frames[int(i)] for i in samples]
-    lengths = _load_episode_lengths(data_config.repo_id)
-    last_offset = delay_steps + action_horizon - 1
-    inside = []
-    tail = 0
-    for i, (ep, fr) in enumerate(zip(eps, frames)):
-        fr = int(fr)
-        length = int(lengths[int(ep)])
-        if 0 <= fr < length:
-            inside.append(i)
-            if fr + last_offset >= length:
-                tail += 1
-    allowed = set(inside)
-    if isinstance(dataset, IndexedSubset):
-        dataset = IndexedSubset(raw_dataset, [i for i in dataset._indices if i in allowed])
-    else:
-        dataset = IndexedSubset(raw_dataset, inside)
-    logging.info(
-        "rm03 anchors split=%s frames=%s tail_repeat_last=%s horizon=10 delay=0.2 offset=%s",
-        split, len(dataset), tail, last_offset,
-    )
-
+    if os.environ.get("KEMO_MEMORY", "0") == "1" and os.environ.get("KEMO_RGB_CACHE_ALL", "0") == "1":
+        dataset = CachedCurrentFrameDataset(dataset)
+    if stride > 1:
+        frame_index = np.asarray(dataset.hf_dataset["frame_index"])
+        keep = np.flatnonzero((frame_index % stride) == 0).tolist()
+        logging.info(
+            "frame_stride=%s keeps %s/%s samples",
+            stride,
+            len(keep),
+            len(dataset),
+        )
+        dataset = IndexedSubset(dataset, keep)
 
     if data_config.prompt_from_task:
         dataset = TransformedDataset(dataset, [_transforms.PromptFromLeRobotTask(dataset_meta.tasks)])
@@ -465,14 +493,7 @@ def create_rlds_dataset(
     )
 
 
-def _camera_inputs(data_config, *, camera_drop: bool):
-    inputs = data_config.data_transforms.inputs
-    if camera_drop:
-        return inputs
-    return tuple(item for item in inputs if type(item).__name__ != "CameraDropProb")
-
-
-def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip_norm_stats: bool = False, action_horizon: int = 0, camera_drop: bool = True) -> Dataset:
+def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip_norm_stats: bool = False, action_horizon: int = 0) -> Dataset:
     """Transform the dataset by applying the data transforms."""
     norm_stats = {}
     if data_config.repo_id != "fake" and not skip_norm_stats:
@@ -495,7 +516,7 @@ def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip
     if lengths:
         tfs.append(AttachEpisodePart(lengths))
     tfs += [
-        *_camera_inputs(data_config, camera_drop=camera_drop),
+        *data_config.data_transforms.inputs,
         _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
         *data_config.model_transforms.inputs,
     ]
@@ -512,7 +533,6 @@ def transform_iterable_dataset(
     skip_norm_stats: bool = False,
     is_batched: bool = False,
     action_horizon: int = 0,
-    camera_drop: bool = True,
 ) -> IterableDataset:
     """Transform the dataset by applying the data transforms."""
     norm_stats = {}
@@ -536,7 +556,7 @@ def transform_iterable_dataset(
     if lengths:
         tfs.append(AttachEpisodePart(lengths))
     tfs += [
-        *_camera_inputs(data_config, camera_drop=camera_drop),
+        *data_config.data_transforms.inputs,
         _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
         *data_config.model_transforms.inputs,
     ]
@@ -547,20 +567,85 @@ def transform_iterable_dataset(
     )
 
 
+def _episode_column(dataset):
+    seen: set[int] = set()
+    cur = dataset
+    while cur is not None and id(cur) not in seen:
+        seen.add(id(cur))
+        hf = getattr(cur, "hf_dataset", None)
+        names = getattr(hf, "column_names", None) if hf is not None else None
+        if names is not None and "episode_index" in names:
+            return hf["episode_index"]
+        nxt = getattr(cur, "_dataset", None)
+        if nxt is None:
+            nxt = getattr(cur, "dataset", None)
+        cur = nxt
+    return None
+
+
+def load_episode_split(repo_id: str, val_ratio: float, val_seed: int) -> tuple[list[int], list[int]]:
+    path = pathlib.Path(repo_id) / "meta" / "episode_split.json"
+    if not path.is_file():
+        raise FileNotFoundError(f"missing episode split: {path}")
+    data = json.loads(path.read_text())
+    train = [int(x) for x in data["train_episodes"]]
+    val = [int(x) for x in data["val_episodes"]]
+    if set(train) & set(val):
+        raise ValueError(f"train/val overlap in {path}")
+    file_seed = int(data.get("seed", -1))
+    if file_seed != int(val_seed):
+        raise ValueError(f"split seed {file_seed} != requested {val_seed}")
+    logging.info(
+        "episode_split %s train=%s val=%s file_ratio=%s requested_ratio=%s",
+        path,
+        len(train),
+        len(val),
+        data.get("val_ratio"),
+        val_ratio,
+    )
+    return train, val
+
+
+def epoch_batches_for_split(config, split: str, world_size: int) -> int:
+    data_config = config.data.create(config.assets_dirs, config.model)
+    train_ids, val_ids = load_episode_split(
+        str(data_config.repo_id),
+        float(getattr(data_config, "val_ratio", 0.0) or 0.0),
+        int(getattr(data_config, "val_seed", 42)),
+    )
+    allow = set(train_ids if split == "train" else val_ids)
+    n = 0
+    ep_path = pathlib.Path(data_config.repo_id) / "meta" / "episodes.jsonl"
+    with ep_path.open() as handle:
+        for line in handle:
+            rec = json.loads(line)
+            if int(rec["episode_index"]) in allow:
+                length = int(rec["length"])
+                n += max(0, length - 12) if os.environ.get("KEMO_MEMORY", "0") == "1" else length
+    world = max(1, int(world_size))
+    local_bs = max(1, int(config.batch_size) // world)
+    return max(1, (n // world) // local_bs)
+
+
 class FilterByEpisode:
     """Keep only samples whose episode_index is in ``allow`` (used for offline val)."""
 
     def __init__(self, dataset, allow: set[int]):
         self._dataset = dataset
-        self._idxs: list[int] = []
-        for i in range(len(dataset)):
-            sample = dataset[i]
-            ep = sample.get("episode_index", sample.get("episode"))
-            if ep is None:
-                continue
-            ep_i = int(ep.item()) if hasattr(ep, "item") else int(ep)
-            if ep_i in allow:
-                self._idxs.append(i)
+        allow = {int(x) for x in allow}
+        column = _episode_column(dataset)
+        if column is None:
+            self._idxs = []
+            for i in range(len(dataset)):
+                sample = dataset[i]
+                ep = sample.get("episode_index", sample.get("episode"))
+                if ep is None:
+                    continue
+                ep_i = int(ep.item()) if hasattr(ep, "item") else int(ep)
+                if ep_i in allow:
+                    self._idxs.append(i)
+        else:
+            self._idxs = [i for i, ep in enumerate(column) if int(ep) in allow]
         if not self._idxs:
             raise ValueError(f"FilterByEpisode: 0 frames in allowlist size={len(allow)}")
 
@@ -580,7 +665,7 @@ def create_data_loader(
     skip_norm_stats: bool = False,
     framework: Literal["jax", "pytorch"] = "jax",
     episode_allowlist: set[int] | None = None,
-    split: str = "train",
+    split: str | None = None,
     num_workers: int | None = None,
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
     """Create a data loader for training.
@@ -593,18 +678,17 @@ def create_data_loader(
         skip_norm_stats: Whether to skip data normalization.
         framework: The framework to use ("jax" or "pytorch").
     """
-    from openpi.training.faktual import prepare, train_allowlist
-
-    config = prepare(config)
-    faktual_train = train_allowlist(config)
-    if faktual_train is not None:
-        episode_allowlist = (
-            faktual_train
-            if episode_allowlist is None
-            else set(episode_allowlist) & faktual_train
-        )
     data_config = config.data.create(config.assets_dirs, config.model)
     logging.info(f"data_config: {data_config}")
+    if episode_allowlist is None and split in {"train", "val"}:
+        ratio = float(getattr(data_config, "val_ratio", 0.0) or 0.0)
+        if ratio > 0:
+            train_ids, val_ids = load_episode_split(
+                str(data_config.repo_id), ratio, int(getattr(data_config, "val_seed", 42))
+            )
+            episode_allowlist = set(train_ids if split == "train" else val_ids)
+        elif split == "val":
+            raise ValueError("split=val requires data.val_ratio > 0")
 
     if data_config.rlds_data_dir is not None:
         return create_rlds_data_loader(
@@ -630,52 +714,7 @@ def create_data_loader(
         skip_norm_stats=skip_norm_stats,
         framework=framework,
         episode_allowlist=episode_allowlist,
-        split=split,
     )
-
-
-
-def _flora_sample_weights(dataset_holder, data_config, split, framework):
-    """Train-split anchor weights from FLORA subtasks. None keeps uniform sampling."""
-    if framework != "pytorch" or split != "train":
-        return None
-    if getattr(data_config, "repo_id", None) in (None, "fake"):
-        return None
-    from openpi.training.flora_weights import RewardTaggedDataset, build_for_dataset, unwrap_index_chain
-
-    dataset = dataset_holder[0]
-    raw, chain = unwrap_index_chain(dataset)
-    if not hasattr(raw, "hf_dataset") or not hasattr(raw, "delta_indices"):
-        return None
-    keys = list(getattr(data_config, "action_sequence_keys", ()) or ())
-    deltas = raw.delta_indices or {}
-    action_key = next((key for key in keys if key in deltas), keys[0] if keys else "action")
-    rewards, sample_weights = build_for_dataset(raw, chain, len(dataset), action_key, split,
-        schedule=getattr(data_config, "grip_weight_schedule", None),
-        peak=getattr(data_config, "grip_peak_weight", None),
-        radius=getattr(data_config, "grip_radius", None),
-        hands=getattr(data_config, "grip_hands", None),
-        plateau=getattr(data_config, "grip_plateau", None),
-        left_radius=getattr(data_config, "grip_left_radius", None),
-        right_radius=getattr(data_config, "grip_right_radius", None),
-        left_plateau=getattr(data_config, "grip_left_plateau", None),
-        right_plateau=getattr(data_config, "grip_right_plateau", None),
-        grip_sample=getattr(data_config, "grip_sample", None),
-        release_left_radius=getattr(data_config, "release_left_radius", None),
-        release_right_radius=getattr(data_config, "release_right_radius", None),
-        release_left_plateau=getattr(data_config, "release_left_plateau", None),
-        release_right_plateau=getattr(data_config, "release_right_plateau", None),
-    )
-    if rewards is not None:
-        dataset_holder[0] = RewardTaggedDataset(dataset, rewards)
-        logging.info("FLORA reward weights attached for %s anchors via %s", len(dataset), action_key)
-    if sample_weights is not None:
-        logging.info(
-            "FLORA subtask sampling min=%s max=%s",
-            float(sample_weights.min()),
-            float(sample_weights.max()),
-        )
-    return sample_weights
 
 
 def create_torch_data_loader(
@@ -692,7 +731,6 @@ def create_torch_data_loader(
     seed: int = 0,
     framework: str = "jax",
     episode_allowlist: set[int] | None = None,
-    split: str = "train",
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
     """Create a data loader for training.
 
@@ -711,33 +749,23 @@ def create_torch_data_loader(
             execute in the main process.
         seed: The seed to use for shuffling the data.
     """
-    dataset = create_torch_dataset(data_config, action_horizon, model_config, split=split)
+    dataset = create_torch_dataset(data_config, action_horizon, model_config)
     if episode_allowlist is not None:
         dataset = FilterByEpisode(dataset, episode_allowlist)
         logging.info("FilterByEpisode keep %s frames from %s episodes", len(dataset), len(episode_allowlist))
     dataset = transform_dataset(
-        dataset, data_config, skip_norm_stats=skip_norm_stats, action_horizon=action_horizon, camera_drop=split == "train"
+        dataset, data_config, skip_norm_stats=skip_norm_stats, action_horizon=action_horizon
     )
+    if framework == "pytorch" and os.environ.get("KEMO_MEMORY", "0") == "1":
+        video_keys = data_config.repack_transforms.inputs[0].structure["images"]
+        dataset = KemoHistoryDataset(dataset, length=int(os.environ.get("KEMO_MEMORY_LENGTH", "8")),
+                                     norm_stats=data_config.norm_stats, video_keys=video_keys)
 
     # Use TorchDataLoader for both frameworks
     # For PyTorch DDP, create DistributedSampler and divide batch size by world size
     # For JAX, divide by process count
     sampler = None
-    dataset_holder = [dataset]
-    flora_sample_weights = _flora_sample_weights(dataset_holder, data_config, split, framework)
-    dataset = dataset_holder[0]
-    if framework == "pytorch" and flora_sample_weights is not None:
-        from openpi.training.flora_weights import DistributedWeightedSampler
-
-        if torch.distributed.is_initialized():
-            replicas = torch.distributed.get_world_size()
-            rank = torch.distributed.get_rank()
-            local_batch_size = batch_size // replicas
-        else:
-            replicas, rank = 1, 0
-            local_batch_size = batch_size
-        sampler = DistributedWeightedSampler(flora_sample_weights, replicas, rank, seed)
-    elif framework == "pytorch":
+    if framework == "pytorch":
         if torch.distributed.is_initialized():
             sampler = torch.utils.data.distributed.DistributedSampler(
                 dataset,
@@ -942,6 +970,9 @@ def _decode_loss_cat_batch(tensor):
 
 def _pack_loss_cats(items) -> dict:
     packed = {}
+    if items and "kemo_episode_index" in items[0]:
+        packed["loss_cat_episode"] = np.asarray([int(it["kemo_episode_index"]) for it in items], dtype=np.int64)
+        packed["loss_cat_frame"] = np.asarray([int(it["kemo_frame_index"]) for it in items], dtype=np.int64)
     prompts = [_item_cat_str(it, "prompt") for it in items]
     subtasks = [_item_cat_str(it, "subtask") for it in items]
     if any(prompts):
@@ -967,6 +998,9 @@ def _unpack_loss_cats(batch, data_config) -> dict:
     repo = os.path.basename(str(repo).rstrip("/")) or "dataset"
     cats = {"dataset": repo}
     if isinstance(batch, dict):
+        for field, output in (("loss_cat_episode", "episode_index"), ("loss_cat_frame", "frame_index")):
+            if field in batch:
+                cats[output] = batch[field].tolist()
         decoded = _decode_loss_cat_batch(batch.get("loss_cat_subtask"))
         if decoded:
             cats["subtask"] = decoded
@@ -1211,27 +1245,7 @@ class DataLoaderImpl(DataLoader):
     def data_config(self) -> _config.DataConfig:
         return self._data_config
 
-    def set_epoch(self, epoch: int) -> None:
-        inner = getattr(self._data_loader, "_data_loader", None)
-        sampler = getattr(inner, "sampler", None)
-        if hasattr(sampler, "set_epoch"):
-            sampler.set_epoch(int(epoch))
-
-
-    def __len__(self) -> int:
-        if getattr(self._data_loader, "_num_batches", None):
-            return int(self._data_loader._num_batches)
-        return len(self._data_loader._data_loader)
-
-
     def __iter__(self):
-        from openpi.training.flora_weights import reset_batch_reward, set_batch_reward
-
         for batch in self._data_loader:
             self._debug_loss_cats = _unpack_loss_cats(batch, self._data_config)
-            reward = batch.pop("reward_weight", None) if isinstance(batch, dict) else None
-            token = set_batch_reward(reward)
-            try:
-                yield _model.Observation.from_dict(batch), batch["actions"]
-            finally:
-                reset_batch_reward(token)
+            yield _model.Observation.from_dict(batch), batch["actions"]

@@ -690,11 +690,6 @@ def get_step_checkpoint_dir(run_dir: str | Path, total_steps: int, step: int) ->
     return get_checkpoints_dir(run_dir) / get_step_identifier(step, total_steps)
 
 
-def get_epoch_checkpoint_dir(run_dir: str | Path, epoch: int) -> Path:
-    """Epoch-numbered checkpoint dir: ``checkpoints/{epoch:06d}`` (preferred naming)."""
-    return get_checkpoints_dir(run_dir) / f"{int(epoch):06d}"
-
-
 def get_pretrained_model_dir(checkpoint_dir: str | Path) -> Path:
     return Path(checkpoint_dir) / PRETRAINED_MODEL_DIR
 
@@ -913,27 +908,28 @@ def load_train_loss_history(output_dir: Path | str) -> tuple[list[int], list[flo
         return [], []
 
 
-def load_train_unpad_history(output_dir: Path | str, n: int) -> list[float | None]:
-    """Unpad curve aligned to the saved train-loss history. Missing points stay None."""
-    blank: list[float | None] = [None] * int(n)
+def load_train_unpad_history(output_dir: Path | str, n_steps: int) -> list[float | None]:
+    """Unpad loss aligned with ``steps``. Missing or short history stays empty slots."""
+    n_steps = max(0, int(n_steps))
     path = Path(output_dir) / TRAIN_LOSS_HISTORY_NAME
-    if not path.is_file():
-        return blank
+    if n_steps == 0 or not path.is_file():
+        return [None] * n_steps
     try:
         with path.open("r", encoding="utf-8") as f:
             payload = json.load(f)
         raw = payload.get("unpad_losses")
-        if not isinstance(raw, list):
-            return blank
+        if not isinstance(raw, list) or len(raw) != n_steps:
+            return [None] * n_steps
         out: list[float | None] = []
-        for value in raw[: int(n)]:
-            out.append(None if value is None else float(value))
-        while len(out) < int(n):
-            out.append(None)
+        for value in raw:
+            if value is None:
+                out.append(None)
+            else:
+                out.append(float(value))
         return out
     except Exception:
-        logging.exception("Failed to load unpad history %s", path)
-        return blank
+        logging.exception("Failed to load unpad history from %s", path)
+        return [None] * n_steps
 
 
 def save_train_loss_plot(
@@ -957,10 +953,10 @@ def save_train_loss_plot(
     try:
         output_dir.mkdir(parents=True, exist_ok=True)
         history_path = output_dir / TRAIN_LOSS_HISTORY_NAME
+        payload: dict[str, Any] = {"steps": list(steps), "losses": list(losses)}
+        if unpad_losses is not None and len(unpad_losses) == len(steps):
+            payload["unpad_losses"] = [None if v is None else float(v) for v in unpad_losses]
         with history_path.open("w", encoding="utf-8") as f:
-            payload = {"steps": list(steps), "losses": list(losses)}
-            if unpad_losses is not None:
-                payload["unpad_losses"] = [None if v is None else float(v) for v in unpad_losses]
             json.dump(payload, f)
 
         import matplotlib
@@ -974,12 +970,19 @@ def save_train_loss_plot(
         ys = np.asarray(losses, dtype=float)
         plot_path = output_dir / filename
         fig, ax = plt.subplots()
-        ax.plot(xs, ys, label="train", color="C0")
-        if unpad_losses is not None and len(unpad_losses) == len(steps):
-            pairs = [(float(x), float(y)) for x, y in zip(xs, unpad_losses) if y is not None]
-            if pairs:
-                ux, uy = zip(*pairs)
-                ax.plot(ux, uy, label="unpad", color="C1")
+        ax.plot(xs, ys, label="loss", color="C0")
+        if unpad_losses is not None and len(unpad_losses) == len(ys):
+            ux, uy = [], []
+            for s, value in zip(xs, unpad_losses):
+                if value is None:
+                    continue
+                try:
+                    uy.append(float(value))
+                except (TypeError, ValueError):
+                    continue
+                ux.append(float(s))
+            if len(ux) >= 2:
+                ax.plot(np.asarray(ux), np.asarray(uy), label="unpad", color="C1")
 
         train_min = float(np.min(ys))
         train_min_step = float(xs[int(np.argmin(ys))])

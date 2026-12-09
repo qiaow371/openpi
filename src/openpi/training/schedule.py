@@ -3,7 +3,10 @@
 from __future__ import annotations
 
 import dataclasses
+import json
 import logging
+import os
+from pathlib import Path
 
 import openpi.training.config as _config
 import openpi.training.data_loader as _data_loader
@@ -16,9 +19,6 @@ def compute_dataset_length(config: _config.TrainConfig) -> tuple[int, bool]:
     Matches training data construction for length purposes. RLDS/DROID length is
     a hardcoded approximation (see ``DroidRldsDataset.__len__``).
     """
-    from openpi.training.faktual import prepare, train_allowlist
-
-    config = prepare(config)
     data_config = config.data.create(config.assets_dirs, config.model)
     if data_config.rlds_data_dir is not None:
         dataset = _data_loader.create_rlds_dataset(
@@ -32,9 +32,19 @@ def compute_dataset_length(config: _config.TrainConfig) -> tuple[int, bool]:
     dataset = _data_loader.create_torch_dataset(
         data_config, config.model.action_horizon, config.model
     )
-    allow = train_allowlist(config)
-    if allow is not None:
-        dataset = _data_loader.FilterByEpisode(dataset, allow)
+    if float(getattr(data_config, "val_ratio", 0.0) or 0.0) > 0:
+        split_path = Path(data_config.repo_id) / "meta/episode_split.json"
+        episode_path = Path(data_config.repo_id) / "meta/episodes.jsonl"
+        split = json.loads(split_path.read_text())
+        allowed = {int(x) for x in split["train_episodes"]}
+        if allowed & {int(x) for x in split["val_episodes"]}:
+            raise ValueError("train/validation episodes overlap")
+        tail = 12 if os.environ.get("KEMO_MEMORY", "0") == "1" else 0
+        count = sum(max(0, int(rec["length"]) - tail) for line in episode_path.read_text().splitlines()
+                    if (rec := json.loads(line))["episode_index"] in allowed)
+        if count < 1:
+            raise ValueError("empty training split")
+        return count, False
     return len(dataset), False
 
 
@@ -85,27 +95,11 @@ def resolve_epoch_schedule(config: _config.TrainConfig) -> _config.TrainConfig:
             config.lr_schedule, decay_steps=num_train_steps
         )
 
-    # Full resume checkpoint every 5 epochs. Older yaml values are replaced.
-    save_every = 5
-    requested = getattr(config, "save_every_epochs", None)
-    if requested is not None and int(requested) != save_every:
-        logging.info(
-            "save_every_epochs=%s replaced by project cadence %s",
-            requested,
-            save_every,
-        )
-    replace_kwargs["save_every_epochs"] = save_every
-    replace_kwargs["save_interval"] = save_every * steps_per_epoch
-    if hasattr(config, "save_full_every_epochs") and getattr(config, "save_full_every_epochs", None) is not None:
-        logging.info(
-            "save_full_every_epochs=%s cleared; every %s-epoch save keeps optimizer state",
-            config.save_full_every_epochs,
-            save_every,
-        )
-    if hasattr(config, "save_full_every_epochs"):
-        replace_kwargs["save_full_every_epochs"] = None
-    if hasattr(config, "save_full_interval"):
-        replace_kwargs["save_full_interval"] = None
+    if config.save_every_epochs is not None:
+        save_every = int(config.save_every_epochs)
+        if save_every <= 0:
+            raise ValueError(f"save_every_epochs must be positive, got {config.save_every_epochs}")
+        replace_kwargs["save_interval"] = save_every * steps_per_epoch
 
     resolved = dataclasses.replace(config, **replace_kwargs)
     logging.info(

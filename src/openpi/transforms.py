@@ -407,7 +407,6 @@ class SubsampleActions(DataTransformFn):
         return data
 
 
-
 # TongBot storage [L0..L6, R0..R6, LG, RG] <-> train slots [L0..L6, LG, R0..R6, RG].
 TONG_TO_INTERLEAVED = (0, 1, 2, 3, 4, 5, 6, 14, 7, 8, 9, 10, 11, 12, 13, 15)
 INTERLEAVED_TO_TONG = (0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 7, 15)
@@ -761,6 +760,29 @@ class TokenizeFASTInputs(DataTransformFn):
             "tokenized_prompt_mask": token_mask,
             "token_ar_mask": ar_mask,
             "token_loss_mask": loss_mask,
+        }
+
+
+@dataclasses.dataclass(frozen=True)
+class TokenizeFASTTargets(DataTransformFn):
+    """Encode normalized actions as FAST tokens. Does not replace the task prompt."""
+
+    tokenizer: _tokenizer.FASTTokenizer
+
+    def __call__(self, data: DataDict) -> DataDict:
+        prompt = data.get("prompt", None)
+        if prompt is None:
+            raise ValueError("Prompt is required")
+        if not isinstance(prompt, str):
+            prompt = prompt.item()
+        state, actions = data["state"], data.get("actions")
+        tokens, token_mask, ar_mask, loss_mask = self.tokenizer.tokenize(prompt, state, actions)
+        return {
+            **data,
+            "fast_tokens": tokens,
+            "fast_token_mask": token_mask,
+            "fast_ar_mask": ar_mask,
+            "fast_loss_mask": loss_mask,
         }
 
 

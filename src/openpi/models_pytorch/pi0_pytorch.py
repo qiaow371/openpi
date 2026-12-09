@@ -1,6 +1,5 @@
 import logging
 import math
-import types
 
 import torch
 from torch import Tensor
@@ -10,16 +9,6 @@ import torch.nn.functional as F  # noqa: N812
 import openpi.models.gemma as _gemma
 from openpi.models_pytorch.gemma_pytorch import PaliGemmaWithExpertModel
 import openpi.models_pytorch.preprocessing_pytorch as _preprocessing
-
-
-def _zw_single_row_linear(self, inputs):
-    """Use GEMM for ZW FP32 one-row Linear; keep parameters and autograd intact."""
-    if (inputs.is_cuda and inputs.dtype == torch.float32
-            and inputs.numel() == inputs.shape[-1]):
-        rows = inputs.reshape(1, inputs.shape[-1])
-        result = F.linear(torch.cat((rows, rows), dim=0), self.weight, self.bias)
-        return result[:1].reshape(*inputs.shape[:-1], self.out_features)
-    return F.linear(inputs, self.weight, self.bias)
 
 
 def get_safe_dtype(target_dtype, device_type):
@@ -93,6 +82,26 @@ def make_att_2d_masks(pad_masks, att_masks):
     return att_2d_masks & pad_2d_masks
 
 
+
+def _detach_cache(cache):
+    """Cut autograd on a prefix KV cache. HF Cache objects are detached in place."""
+    if cache is None:
+        return None
+    if torch.is_tensor(cache):
+        return cache.detach()
+    if isinstance(cache, list):
+        return [_detach_cache(item) for item in cache]
+    if isinstance(cache, tuple):
+        return tuple(_detach_cache(item) for item in cache)
+    key_cache = getattr(cache, "key_cache", None)
+    value_cache = getattr(cache, "value_cache", None)
+    if isinstance(key_cache, list) and isinstance(value_cache, list):
+        cache.key_cache = [_detach_cache(item) for item in key_cache]
+        cache.value_cache = [_detach_cache(item) for item in value_cache]
+        return cache
+    return cache
+
+
 class PI0Pytorch(nn.Module):
     def __init__(self, config):
         super().__init__()
@@ -119,14 +128,6 @@ class PI0Pytorch(nn.Module):
             self.state_proj = nn.Linear(32, action_expert_config.width)
             self.action_time_mlp_in = nn.Linear(2 * action_expert_config.width, action_expert_config.width)
             self.action_time_mlp_out = nn.Linear(action_expert_config.width, action_expert_config.width)
-
-        # This runtime's FP32 GEMV segfaults for single-row inputs (time MLP
-        # and adaptive RMSNorm conditioning). Apply only to this model on ZW.
-        if torch.cuda.is_available() and "ZW-" in torch.cuda.get_device_name():
-            for module in self.modules():
-                if isinstance(module, nn.Linear):
-                    module.forward = types.MethodType(_zw_single_row_linear, module)
-            logging.info("ZW single-row FP32 Linear compatibility enabled")
 
         torch.set_float32_matmul_precision("high")
         self.sample_actions = torch.compile(self.sample_actions, mode="max-autotune")
@@ -179,7 +180,13 @@ class PI0Pytorch(nn.Module):
         return torch.where(att_2d_masks_4d, 0.0, -2.3819763e38)
 
     def _preprocess_observation(self, observation, *, train=True):
-        """Helper method to preprocess observation."""
+        """Helper method to preprocess observation.
+
+        Image augmentation runs only while the module is in train mode.
+        Validation calls eval() first, so crop / rotation / color jitter stay off.
+        """
+        if not self.training:
+            train = False
         observation = _preprocessing.preprocess_observation_pytorch(observation, train=train)
         return (
             list(observation.images.values()),
@@ -333,8 +340,80 @@ class PI0Pytorch(nn.Module):
 
         return embs, pad_masks, att_masks, adarms_cond
 
+    def _fast_cross_entropy(self, observation) -> Tensor:
+        """Next-token loss on Action: {FAST}|. Images attend freely; the postfix is causal."""
+        if observation.fast_tokens is None or observation.fast_loss_mask is None:
+            raise ValueError("fast_ce is on but the batch has no FAST tokens")
+        images, img_masks, _lang_tokens, _lang_masks, _state = self._preprocess_observation(
+            observation, train=self.training
+        )
+        fast_tokens = observation.fast_tokens.to(images[0].device)
+        fast_pad = observation.fast_token_mask.to(device=images[0].device, dtype=torch.bool)
+        fast_ar = observation.fast_ar_mask.to(device=images[0].device)
+        fast_loss = observation.fast_loss_mask.to(device=images[0].device, dtype=torch.bool)
+
+        embs = []
+        pad_masks = []
+        att_chunks = []
+        for img, img_mask in zip(images, img_masks, strict=True):
+            img_emb = self.paligemma_with_expert.embed_image(img)
+            bsize, n_img, _dim = img_emb.shape
+            embs.append(img_emb)
+            pad_masks.append(img_mask[:, None].expand(bsize, n_img))
+            att_chunks.append(torch.zeros(bsize, n_img, dtype=fast_ar.dtype, device=img_emb.device))
+
+        lang_emb = self.paligemma_with_expert.embed_language_tokens(fast_tokens)
+        lang_emb = lang_emb * math.sqrt(lang_emb.shape[-1])
+        embs.append(lang_emb)
+        pad_masks.append(fast_pad)
+        att_chunks.append(fast_ar.to(dtype=lang_emb.dtype))
+
+        embs = torch.cat(embs, dim=1)
+        pad_masks = torch.cat(pad_masks, dim=1)
+        att_masks = torch.cat(att_chunks, dim=1)
+        if (
+            self.paligemma_with_expert.paligemma.language_model.layers[0].self_attn.q_proj.weight.dtype
+            == torch.bfloat16
+        ):
+            embs = embs.to(dtype=torch.bfloat16)
+
+        att_2d = make_att_2d_masks(pad_masks, att_masks)
+        position_ids = torch.cumsum(pad_masks, dim=1) - 1
+        # Float32 additive mask plus eager attention. PPU SDPA rejects a float
+        # mask against bf16 queries, and a bf16 mask comes back as NaN.
+        att_4d = self._prepare_attention_masks_4d(att_2d).to(dtype=torch.float32)
+        lang_model = self.paligemma_with_expert.paligemma.language_model
+        prev_impl = lang_model.config._attn_implementation
+        lang_model.config._attn_implementation = "eager"
+        try:
+            prefix_out, _ = self.paligemma_with_expert.forward(
+                attention_mask=att_4d,
+                position_ids=position_ids,
+                past_key_values=None,
+                inputs_embeds=[embs, None],
+                use_cache=False,
+                adarms_cond=[None, None],
+            )
+        finally:
+            lang_model.config._attn_implementation = prev_impl
+        hidden = prefix_out[0] if isinstance(prefix_out, (tuple, list)) else prefix_out
+        n_img = embs.shape[1] - fast_tokens.shape[1]
+        text_hidden = hidden[:, n_img - 1 : -1]
+        logits = self.paligemma_with_expert.paligemma.lm_head(text_hidden)
+        targets = fast_tokens[:, :]
+        mask = fast_loss & fast_pad
+        if int(mask.sum()) == 0:
+            raise ValueError("FAST loss mask is empty")
+        return F.cross_entropy(logits[mask].float(), targets[mask].long())
+
     def forward(self, observation, actions, noise=None, time=None) -> Tensor:
         """Do a full training forward pass and compute the loss (batch_size x num_steps x num_motors)"""
+        self._fast_ce_value = None
+        if getattr(self.config, "fast_ce", False):
+            ce = self._fast_cross_entropy(observation)
+            self._fast_ce_value = ce
+            if getattr(self.config, "fast_only", False):
+                return ce.reshape(1)
         images, img_masks, lang_tokens, lang_masks, state = self._preprocess_observation(observation, train=self.training)
 
         if noise is None:
@@ -355,6 +434,37 @@ class PI0Pytorch(nn.Module):
         ):
             suffix_embs = suffix_embs.to(dtype=torch.bfloat16)
             prefix_embs = prefix_embs.to(dtype=torch.bfloat16)
+
+        if getattr(self.config, "fm_detach_vlm", False):
+            # FAST CE already ran with gradients. This prefix pass only builds the KV
+            # the action expert reads, and that KV must not carry flow-matching grads.
+            prefix_att_2d = make_att_2d_masks(prefix_pad_masks, prefix_att_masks)
+            prefix_position_ids = torch.cumsum(prefix_pad_masks, dim=1) - 1
+            prefix_att_4d = self._prepare_attention_masks_4d(prefix_att_2d)
+            lang_model = self.paligemma_with_expert.paligemma.language_model
+            prev_impl = lang_model.config._attn_implementation
+            lang_model.config._attn_implementation = "eager"
+            try:
+                with torch.no_grad():
+                    _, past_key_values = self.paligemma_with_expert.forward(
+                        attention_mask=prefix_att_4d,
+                        position_ids=prefix_position_ids,
+                        past_key_values=None,
+                        inputs_embeds=[prefix_embs, None],
+                        use_cache=True,
+                        adarms_cond=[None, None],
+                    )
+            finally:
+                lang_model.config._attn_implementation = prev_impl
+            past_key_values = _detach_cache(past_key_values)
+            v_t = self.denoise_step(
+                state,
+                prefix_pad_masks,
+                past_key_values,
+                x_t,
+                time,
+            )
+            return F.mse_loss(u_t, v_t, reduction="none")
 
         pad_masks = torch.cat([prefix_pad_masks, suffix_pad_masks], dim=1)
         att_masks = torch.cat([prefix_att_masks, suffix_att_masks], dim=1)

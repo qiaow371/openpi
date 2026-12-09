@@ -134,8 +134,9 @@ def main() -> None:
     print(f"repo_id:     {repo_id}")
     print(f"prompt_from_task:    {prompt_task}")
     print(f"prompt_from_subtask: {prompt_sub}")
+    vn = str(getattr(data_cfg, "vector_norm", "") or "").strip().lower()
+    print(f"vector_norm: {vn or 'default'}")
     print(f"trainable_modules:   {getattr(cfg, 'trainable_modules', 'all')}")
-    print(f"flow_loss:           {getattr(cfg, 'flow_loss', 'pi05')}")
     stage2 = getattr(cfg, "stage2_trainable_modules", None)
     if stage2:
         step = getattr(cfg, "stage2_start_step", None)

@@ -26,7 +26,6 @@ import openpi.training.droid_rlds_dataset as droid_rlds_dataset
 import openpi.training.misc.roboarena_config as roboarena_config
 import openpi.training.optimizer as _optimizer
 import openpi.training.weight_loaders as weight_loaders
-import openpi.training.camera_drop as _camera_drop
 import openpi.transforms as _transforms
 
 ModelType: TypeAlias = _model.ModelType
@@ -66,32 +65,6 @@ class AssetsConfig:
 
 @dataclasses.dataclass(frozen=True)
 class DataConfig:
-
-    # YAML: data.grip_peak_weight: 2
-    grip_peak_weight: float | None = 2.0
-    # YAML: data.grip_radius: 7
-    grip_radius: int | None = 7
-    # YAML: data.grip_left_radius / data.grip_right_radius. Unset uses grip_radius.
-    grip_left_radius: int | None = None
-    grip_right_radius: int | None = None
-    # YAML: data.grip_hands: left | right | both
-    grip_hands: str | None = "both"
-    # YAML: data.grip_plateau: 3
-    grip_plateau: int = 3
-    # YAML: data.grip_left_plateau / data.grip_right_plateau. Unset uses grip_plateau.
-    grip_left_plateau: int | None = None
-    grip_right_plateau: int | None = None
-    # YAML: data.release_left_radius / data.release_right_radius. Grip is close. Release is open.
-    release_left_radius: int | None = None
-    release_right_radius: int | None = None
-    release_left_plateau: int | None = None
-    release_right_plateau: int | None = None
-    # YAML: data.grip_weight_schedule: smoothstep | constant | exponential
-    # smoothstep holds the peak for plateau frames on each side, then falls to 1 at the radius.
-    grip_weight_schedule: str = "smoothstep"
-    # YAML: data.grip_sample. 2 lists the close window twice and does not multiply loss.
-    grip_sample: int | None = None
-
     # LeRobot repo id. If None, fake data will be created.
     repo_id: str | None = None
     # Directory within the assets directory containing the data assets.
@@ -116,12 +89,10 @@ class DataConfig:
     # LeRobot dataset is using different keys to represent the action.
     action_sequence_keys: Sequence[str] = ("actions",)
 
-    # Temporal downsample on native Hz. Prefer target_fps; frame_stride is
-    # convenience (15 Hz + stride 3 → 5 Hz). YAML: data.target_fps: 5
+    # Action chunk / sample step in source frames. 1 = consecutive.
+    # 15 Hz with stride 3 keeps frames 0,3,6,... (5 Hz). YAML: data.frame_stride: 3
     frame_stride: int = 1
-    target_fps: float | None = None
-
-    # Obs at t, action[0] at t+round(action_delay_sec*fps). 0.2s @ 15 Hz = 3.
+    # Obs at t, action[0] at t+round(action_delay_sec*fps). Benchmark 0.2s @ 15 Hz = 3.
     # YAML: data.action_delay_sec: 0.2. Set 0 to keep same-timestamp pairing.
     action_delay_sec: float = 0.2
 
@@ -130,6 +101,9 @@ class DataConfig:
     # If true and ``<repo>/meta/subtask_spans.jsonl`` exists, overwrite prompt
     # per frame with the matching subtask (π0.5 ˆℓ). Misses keep the global task.
     prompt_from_subtask: bool = False
+    # Read meta/episode_split.json. 0 keeps every episode in the train loader.
+    val_ratio: float = 0.0
+    val_seed: int = 42
 
     # Only used for RLDS data loader (ie currently only used for DROID).
     rlds_data_dir: str | None = None
@@ -137,10 +111,6 @@ class DataConfig:
     action_space: droid_rlds_dataset.DroidActionSpace | None = None
     # Path to the data filter file for DROID dataset
     filter_dict_path: str | None = None
-    # Held-out episode fraction. 0.1 is a 9:1 train:val split. 0 disables it.
-    # The episode ids live in <repo>/meta/episode_split.json (same ratio and seed).
-    val_ratio: float = 0.0
-    val_seed: int = 42
 
 
 class GroupFactory(Protocol):
@@ -170,10 +140,21 @@ class ModelTransformFactory(GroupFactory):
                 )
             case _model.ModelType.PI05:
                 assert isinstance(model_config, pi0_config.Pi0Config)
+                fast_inputs = []
+                if getattr(model_config, "fast_ce", False):
+                    fast_inputs.append(
+                        _transforms.TokenizeFASTTargets(
+                            _tokenizer.FASTTokenizer(
+                                int(getattr(model_config, "fast_max_len", 512)),
+                                fast_tokenizer_path=str(model_config.fast_tokenizer_path),
+                            )
+                        )
+                    )
                 return _transforms.Group(
                     inputs=[
                         _transforms.InjectDefaultPrompt(self.default_prompt),
                         _transforms.ResizeImages(224, 224),
+                        *fast_inputs,
                         _transforms.TokenizePrompt(
                             _tokenizer.PaligemmaTokenizer(model_config.max_token_len),
                             discrete_state_input=model_config.discrete_state_input,
@@ -283,35 +264,14 @@ class SimpleDataConfig(DataConfigFactory):
 
 @dataclasses.dataclass(frozen=True)
 class LeRobotAlohaDataConfig(DataConfigFactory):
-
-    # YAML: data.grip_peak_weight: 2
-    grip_peak_weight: float | None = 2.0
-    # YAML: data.grip_radius: 7
-    grip_radius: int | None = 7
-    # YAML: data.grip_left_radius / data.grip_right_radius. Unset uses grip_radius.
-    grip_left_radius: int | None = None
-    grip_right_radius: int | None = None
-    # YAML: data.grip_hands: left | right | both
-    grip_hands: str | None = "both"
-    # YAML: data.grip_plateau: 3
-    grip_plateau: int = 3
-    # YAML: data.grip_left_plateau / data.grip_right_plateau. Unset uses grip_plateau.
-    grip_left_plateau: int | None = None
-    grip_right_plateau: int | None = None
-    # YAML: data.release_left_radius / data.release_right_radius. Grip is close. Release is open.
-    release_left_radius: int | None = None
-    release_right_radius: int | None = None
-    release_left_plateau: int | None = None
-    release_right_plateau: int | None = None
-    # YAML: data.grip_weight_schedule: smoothstep | constant | exponential
-    # smoothstep holds the peak for plateau frames on each side, then falls to 1 at the radius.
-    grip_weight_schedule: str = "smoothstep"
-    # YAML: data.grip_sample. 2 lists the close window twice and does not multiply loss.
-    grip_sample: int | None = None
-
     # If true, will convert joint dimensions to deltas with respect to the current state before passing to the model.
     # Gripper dimensions will remain in absolute values.
     use_delta_joint_actions: bool = True
+    # YAML: data.delta_in_normalized_space: true
+    # Subtract the current state after quantile/z-score norm. Use this when
+    # norm_stats were computed on absolute actions. Raw deltas normalized with
+    # those stats sit far outside [-1, 1] on joints whose range does not cover 0.
+    delta_in_normalized_space: bool = False
     # If provided, will be injected into the input data if the "prompt" key is not present.
     default_prompt: str | None = None
     # If true, load prompt from LeRobot meta/tasks.jsonl via each sample's task_index
@@ -331,18 +291,16 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
     # 落盘 [左7|右7|左爪|右爪] 重排成 [左7|左爪|右7|右爪]，再配 delta_action_dims [7, -1, 7, -1]。
     interleave_grippers: bool = False
     # YAML: data.image_keys: [observation.images.cam_mid, observation.images.cam_left, observation.images.cam_right]
-    # 空则沿用 TrainConfig 里的 repack（front/left/right）。
+    # 空则沿用 TrainConfig 里的 repack。
     image_keys: Sequence[str] | None = None
-    # YAML: data.drop_cameras: [right_wrist_0_rgb]
-    # 槽名 base_0_rgb / left_wrist_0_rgb / right_wrist_0_rgb。
-    # 关掉的槽不进 repack，AlohaInputs 填零图并且 image_mask=False。
-    drop_cameras: Sequence[str] = ()
-    # Native-Hz temporal downsample. YAML: data.target_fps: 5 or data.frame_stride: 3
+    # Source-frame step. YAML: data.frame_stride: 3 → native 15 Hz as 5 Hz.
     frame_stride: int = 1
-    target_fps: float | None = None
-    # YAML: data.action_delay_sec. 15 Hz: 0.1s → 2 frames, 0.2s → 3.
+    # Obs at t, action[0] at t+round(action_delay_sec*fps). Benchmark 0.2s @ 15 Hz = 3.
+    # YAML: data.action_delay_sec: 0.2. Set 0 to keep same-timestamp pairing.
     action_delay_sec: float = 0.2
-    # YAML: data.val_ratio: 0.1  is 9:1 train:val. data.val_seed must match episode_split.json.
+    # YAML: data.vector_norm: quantile | zscore.
+    # Empty keeps the pi0.5 default (quantile) and the pi0 default (zscore).
+    vector_norm: str = ""
     val_ratio: float = 0.0
     val_seed: int = 42
 
@@ -361,13 +319,6 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
         )
     )
     # Action keys that will be used to read the action sequence from the dataset.
-    # YAML: data.camera_drop_prob. 0.0 keeps that camera. Default uses all three.
-    camera_drop_prob: dict[str, float] = dataclasses.field(default_factory=_camera_drop.default_camera_drop_prob)
-    # YAML: data.faktual. false leaves the dataset and norm stats unchanged.
-    faktual: bool = False
-    faktual_selected: str | None = None
-    faktual_val_ratio: float = 0.1
-    faktual_seed: int = 42
     action_sequence_keys: Sequence[str] = ("action",)
 
     @override
@@ -376,34 +327,19 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
             inputs=[aloha_policy.AlohaInputs(adapt_to_pi=self.adapt_to_pi)],
             outputs=[aloha_policy.AlohaOutputs(adapt_to_pi=self.adapt_to_pi)],
         )
-        drop = tuple(str(x) for x in (self.drop_cameras or ()))
-        allowed = ("base_0_rgb", "left_wrist_0_rgb", "right_wrist_0_rgb")
-        unknown = [name for name in drop if name not in allowed]
-        if unknown:
-            raise ValueError(f"drop_cameras 只能是 {allowed}，得到 {unknown}")
-        if len(set(drop)) >= len(allowed):
-            raise ValueError("drop_cameras 不能把三路相机都关掉")
-        if self.image_keys or drop:
-            if not self.image_keys:
-                raise ValueError("drop_cameras 需要同时写 data.image_keys（base, left, right）")
+        if self.image_keys:
             if len(self.image_keys) != 3:
-                raise ValueError(f"image_keys 需要 3 个（base, left, right），得到 {self.image_keys}")
+                raise ValueError(f"image_keys 需要 3 个（base, left, right），得到 {list(self.image_keys)}")
             base_key, left_key, right_key = (str(x) for x in self.image_keys)
-            mapping = {
-                "base_0_rgb": base_key,
-                "left_wrist_0_rgb": left_key,
-                "right_wrist_0_rgb": right_key,
-            }
-            images = {slot: key for slot, key in mapping.items() if slot not in set(drop)}
-            data_transforms = _transforms.Group(
-                inputs=[aloha_policy.AlohaInputs(adapt_to_pi=self.adapt_to_pi)],
-                outputs=[aloha_policy.AlohaOutputs(adapt_to_pi=self.adapt_to_pi)],
-            )
             repack_transforms = _transforms.Group(
                 inputs=[
                     _transforms.RepackTransform(
                         {
-                            "images": images,
+                            "images": {
+                                "base_0_rgb": base_key,
+                                "left_wrist_0_rgb": left_key,
+                                "right_wrist_0_rgb": right_key,
+                            },
                             "state": "observation.state",
                             "actions": "action",
                         }
@@ -417,28 +353,7 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
                 inputs=[_transforms.ReorderActionDims(_transforms.TONG_TO_INTERLEAVED)],
                 outputs=[_transforms.ReorderActionDims(_transforms.INTERLEAVED_TO_TONG)],
             )
-        if getattr(self, "faktual", False):
-            from openpi.training.faktual import (
-                DELAY_SEC,
-                DELTA_DIMS,
-                InterleaveGripperDims,
-                UndoInterleaveGripperDims,
-            )
-            if not getattr(self, "use_delta_joint_actions", True):
-                raise ValueError("data.faktual 要求关节 delta，不能同时关掉 use_delta_joint_actions")
-            if not getattr(self, "interleave_grippers", False):
-                data_transforms = data_transforms.push(
-                    inputs=[InterleaveGripperDims()],
-                    outputs=[UndoInterleaveGripperDims()],
-                )
-            updates = {}
-            if "delta_action_dims" in self.__dataclass_fields__:
-                updates["delta_action_dims"] = DELTA_DIMS
-            if "action_delay_sec" in self.__dataclass_fields__:
-                updates["action_delay_sec"] = DELAY_SEC
-            if updates:
-                self = dataclasses.replace(self, **updates)
-        if self.use_delta_joint_actions:
+        if self.use_delta_joint_actions and not self.delta_in_normalized_space:
             delta_action_mask = _transforms.make_bool_mask(
                 *[int(x) for x in self.delta_action_dims]
             )
@@ -448,15 +363,30 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
             )
 
         model_transforms = ModelTransformFactory(default_prompt=self.default_prompt)(model_config)
+        if self.use_delta_joint_actions and self.delta_in_normalized_space:
+            delta_action_mask = _transforms.make_bool_mask(
+                *[int(x) for x in self.delta_action_dims]
+            )
+            # After Normalize, before FAST / prompt tokenization. AbsoluteActions
+            # is a model output, so it runs before Unnormalize.
+            model_transforms = _transforms.Group(
+                inputs=(_transforms.DeltaActions(delta_action_mask), *model_transforms.inputs),
+                outputs=(*model_transforms.outputs, _transforms.AbsoluteActions(delta_action_mask)),
+            )
 
-        probs = _camera_drop.normalize_camera_drop_prob(
-            self.camera_drop_prob,
-            hard_drop=tuple(str(x) for x in (getattr(self, "drop_cameras", ()) or ())),
-        )
-        if probs:
-            data_transforms = data_transforms.push(inputs=[_camera_drop.CameraDropProb(probs)])
+        data_config = self.create_base_config(assets_dirs, model_config)
+        vn = (self.vector_norm or "").strip().lower()
+        if vn == "zscore":
+            data_config = dataclasses.replace(data_config, use_quantile_norm=False)
+        elif vn == "quantile":
+            data_config = dataclasses.replace(data_config, use_quantile_norm=True)
+        elif vn:
+            raise ValueError(
+                f"vector_norm={self.vector_norm!r}; only quantile or zscore"
+            )
+
         return dataclasses.replace(
-            self.create_base_config(assets_dirs, model_config),
+            data_config,
             repack_transforms=repack_transforms,
             data_transforms=data_transforms,
             model_transforms=model_transforms,
@@ -464,24 +394,9 @@ class LeRobotAlohaDataConfig(DataConfigFactory):
             prompt_from_task=self.prompt_from_task,
             prompt_from_subtask=self.prompt_from_subtask,
             frame_stride=int(self.frame_stride),
-            target_fps=self.target_fps,
             action_delay_sec=float(self.action_delay_sec),
             val_ratio=float(self.val_ratio),
             val_seed=int(self.val_seed),
-            grip_peak_weight=None if self.grip_peak_weight is None else float(self.grip_peak_weight),
-            grip_radius=None if self.grip_radius is None else int(self.grip_radius),
-            grip_left_radius=None if self.grip_left_radius is None else int(self.grip_left_radius),
-            grip_right_radius=None if self.grip_right_radius is None else int(self.grip_right_radius),
-            grip_hands=None if not self.grip_hands else str(self.grip_hands),
-            grip_plateau=int(self.grip_plateau),
-            grip_left_plateau=None if self.grip_left_plateau is None else int(self.grip_left_plateau),
-            grip_right_plateau=None if self.grip_right_plateau is None else int(self.grip_right_plateau),
-            grip_weight_schedule=str(self.grip_weight_schedule or "smoothstep"),
-            grip_sample=None if self.grip_sample is None else int(self.grip_sample),
-            release_left_radius=None if self.release_left_radius is None else int(self.release_left_radius),
-            release_right_radius=None if self.release_right_radius is None else int(self.release_right_radius),
-            release_left_plateau=None if self.release_left_plateau is None else int(self.release_left_plateau),
-            release_right_plateau=None if self.release_right_plateau is None else int(self.release_right_plateau),
         )
 
 
@@ -824,7 +739,7 @@ class TrainConfig:
     num_epochs: int | None = None
     # When set together with ``num_epochs``, converts to
     # ``save_interval = save_every_epochs * steps_per_epoch``.
-    save_every_epochs: int | None = 5
+    save_every_epochs: int | None = None
     # Save full train_state (weights + Adam m/v) every N epochs. Unset = every
     # ``save_interval`` still writes a full checkpoint (old behavior).
     # When set, regular saves are params-only (inference); ``--resume`` needs the
@@ -859,22 +774,13 @@ class TrainConfig:
     fsdp_devices: int = 1
 
     # PyTorch only: which π0.5 modules receive flow-matching gradients.
-    # ``paligemma`` = VLM prefix (vision + language + image projector).
-    # ``action`` = Gemma expert + action/time heads. ``projector`` = action_in_proj,
-    # action_out_proj, time_mlp only; vision, LLM, and the Gemma expert stay frozen.
-    trainable_modules: Literal["all", "paligemma", "action", "projector"] = "all"
+    # ``paligemma`` = VLM prefix (vision + language); ``action`` = Gemma expert + action/time heads.
+    trainable_modules: Literal["all", "paligemma", "action"] = "all"
     # Optional second freeze schedule. Switch at the start of ``stage2_start_epoch`` (0-based epoch count).
-    stage2_trainable_modules: Literal["all", "paligemma", "action", "projector"] | None = None
+    stage2_trainable_modules: Literal["all", "paligemma", "action"] | None = None
     stage2_start_epoch: int | None = None
     # If set, wins over ``stage2_start_epoch`` (switch after this many completed steps).
     stage2_start_step: int | None = None
-
-    # How the flow-matching MSE is reduced before backward and valid.
-    # ``pi05``: mean over every element of [B, H, D], pad included.
-    # ``groot``: mean over the real action dims only. Pad is out of the sum
-    # and the denominator, so those outputs get no gradient.
-    # Time interpolation and the velocity target stay pi0.5.
-    flow_loss: Literal["pi05", "groot"] = "pi05"
 
     @property
     def assets_dirs(self) -> pathlib.Path:
@@ -1283,23 +1189,21 @@ _CONFIGS = [
         num_train_steps=80000,
         batch_size=16,
     ),
+    # 00108 纯 RGB：cam_mid/left/right，不读 observation.depths。
     TrainConfig(
-        name="pi05_tongbot_cam",
-        model=pi0_config.Pi0Config(pi05=True),
+        name="pi05_aloha_rgb",
+        model=pi0_config.Pi0Config(pi05=True, use_depth_encoder=False, use_force6d_encoder=False),
         data=LeRobotAlohaDataConfig(
             repo_id="/home/agilex/dataset-pika_aloha-joint",
-            # Precompute: scripts/compute_norm_stats.py → {repo_id}/norm_stats.json
-            # YAML data.assets can override these paths.
             assets=AssetsConfig(
                 assets_dir="/home/agilex/dataset-pika_aloha-joint",
                 asset_id=".",
             ),
             default_prompt="null",
-            # 自定义双臂 16D（左8|右8，joint7=夹爪）不要走 Aloha14D 的 pi 空间翻转
             adapt_to_pi=False,
             use_delta_joint_actions=True,
-            # [左7关节 delta | 左爪 abs | 右7关节 delta | 右爪 abs]
-            delta_action_dims=(7, -1, 7, -1),
+            delta_action_dims=(7, 7, -1, -1),
+            prompt_from_task=True,
             repack_transforms=_transforms.Group(
                 inputs=[
                     _transforms.RepackTransform(

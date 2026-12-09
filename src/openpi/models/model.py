@@ -96,6 +96,10 @@ class Observation(Generic[ArrayT]):
     # Low-dimensional robot state.
     state: at.Float[ArrayT, "*b s"]
 
+    memory_images: Any | None = None
+    memory_states: Any | None = None
+    memory_valid: Any | None = None
+
     # Optional fields (with defaults)
 
     # Depth images (optional), treated as a separate modality from RGB images.
@@ -133,6 +137,11 @@ class Observation(Generic[ArrayT]):
     token_ar_mask: at.Int[ArrayT, "*b l"] | None = None
     # Token loss mask (for FAST autoregressive model).
     token_loss_mask: at.Bool[ArrayT, "*b l"] | None = None
+    # Separate FAST target. Not the flow-matching prompt.
+    fast_tokens: at.Int[ArrayT, "*b fl"] | None = None
+    fast_token_mask: at.Bool[ArrayT, "*b fl"] | None = None
+    fast_ar_mask: at.Int[ArrayT, "*b fl"] | None = None
+    fast_loss_mask: at.Bool[ArrayT, "*b fl"] | None = None
 
     @classmethod
     def from_dict(cls, data: at.PyTree[ArrayT]) -> "Observation[ArrayT]":
@@ -178,6 +187,9 @@ class Observation(Generic[ArrayT]):
             images=data["image"],
             image_masks=data["image_mask"],
             state=data["state"],
+            memory_images=data.get("memory_images"),
+            memory_states=data.get("memory_states"),
+            memory_valid=data.get("memory_valid"),
             depths=data.get("depths"),
             depths_masks=data.get("depths_mask"),
             tactile_force3d=data.get("tactile_force3d"),  # Optional tactile data dict
@@ -188,6 +200,10 @@ class Observation(Generic[ArrayT]):
             tokenized_prompt_mask=data.get("tokenized_prompt_mask"),
             token_ar_mask=data.get("token_ar_mask"),
             token_loss_mask=data.get("token_loss_mask"),
+            fast_tokens=data.get("fast_tokens"),
+            fast_token_mask=data.get("fast_token_mask"),
+            fast_ar_mask=data.get("fast_ar_mask"),
+            fast_loss_mask=data.get("fast_loss_mask"),
         )
 
     def to_dict(self) -> at.PyTree[ArrayT]:
