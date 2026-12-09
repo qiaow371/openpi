@@ -42,6 +42,7 @@ try:
 except Exception:
     pass
 import torch.distributed as dist
+import action_monitor
 import torch.nn.parallel
 import tqdm
 import wandb
@@ -619,7 +620,7 @@ def _loss_probe_stats(mat) -> dict:
     real = mat[:, :n_real]
     pad = mat[:, n_real:]
     dim = real.mean(axis=0)
-    per_step = mat.mean(axis=1)
+    per_step = real.mean(axis=1)
     first = float(per_step[0]) if per_step.size else 0.0
     last = float(per_step[-1]) if per_step.size else 0.0
     pad_dim = pad.mean(axis=0) if pad.size else np.asarray([])
@@ -634,16 +635,15 @@ def _loss_probe_stats(mat) -> dict:
         "real_mean": round(float(real.mean()), 5),
         "unpad_loss": round(float(real.mean()), 5),
         "unpad_dims": int(real.shape[1]),
-        "pad_mean": round(float(pad.mean()), 5),
+        "pad_mean": round(float(pad.mean()), 5) if pad.size else None,
         "group_joints": round(float(dim[np.asarray(_JOINT_IDX)].mean()), 5) if dim.size >= 16 else None,
         "group_gripper": round(float(dim[np.asarray(_GRIP_IDX)].mean()), 5) if dim.size >= 16 else None,
-        "dim_names": list(DIM_NAMES[: int(dim.size)]),
         "step_first": round(first, 5),
         "step_last": round(last, 5),
         "tail_head_ratio": round(last / (first + 1e-8), 5),
         "worst_dim": int(dim.argmax()),
         "best_dim": int(dim.argmin()),
-        "verdict": "cold-expert" if float(pad.mean()) > _PROBE_PAD_MEAN_COLD else "warm",
+        "verdict": "unassessed",
     }
 
 
@@ -701,7 +701,7 @@ def _write_loss_probe(checkpoint_dir: str, step, mat, extras=None) -> None:
         if cats:
             extra = " cats=%s" % len(cats)
         logging.info(
-            "PROBE step=%s real=%.4f pad=%.4f unpad=%.4f dims=%d worst=d%d(%.3f) best=d%d(%.3f) verdict=%s%s",
+            "PROBE step=%s real=%.4f pad=%s unpad=%.4f dims=%d worst=d%d(%.3f) best=d%d(%.3f) verdict=%s%s",
             step,
             rec["real_mean"],
             rec["pad_mean"],
@@ -1090,34 +1090,18 @@ def _write_action_dim_abort_report(checkpoint_dir: str, result: dict) -> str:
     return md_path
 
 
-def _guard_action_dims(checkpoint_dir, step, mat, scalar_loss, is_main, device) -> None:
-    """前 100 步盯全部 action dim；异常写 report 并停训。PI05_ACTION_DIM_GUARD=0 可关。"""
-    if os.environ.get("PI05_ACTION_DIM_GUARD", "1").strip().lower() in ("0", "false", "off", "no"):
-        return
+def _guard_action_dims(checkpoint_dir, step, mat, scalar_loss, is_main, device, settings) -> None:
     result = _evaluate_action_dims(mat, step=int(step), scalar_loss=scalar_loss)
-    abort = bool(result["abort"])
-    try:
-        if dist.is_available() and dist.is_initialized():
-            flag = torch.tensor([1 if abort else 0], device=device, dtype=torch.int32)
-            dist.all_reduce(flag, op=dist.ReduceOp.MAX)
-            abort = bool(int(flag.item()))
-    except Exception:  # noqa: BLE001 - 集合失败时仍用本 rank 的判断
-        pass
-    if not abort:
+    action_monitor.apply_scalar_window(result, step, scalar_loss, settings)
+    failure = action_monitor.triggering_report(result, mat, device)
+    if failure is None:
         return
+    report, failing_mat = failure
     if is_main:
-        try:
-            md = _write_action_dim_abort_report(checkpoint_dir, result)
-            logging.error("ACTION-DIM ABORT report=%s", md)
-        except Exception as e:  # noqa: BLE001
-            logging.error("ACTION-DIM ABORT 写 report 失败：%s", e)
-        try:
-            _write_loss_probe(checkpoint_dir, step, mat)
-        except Exception:  # noqa: BLE001
-            pass
-    msg = "; ".join(result.get("reasons") or ["action-dim guard abort"])
-    logging.error("ACTION-DIM ABORT step=%s %s", step, msg)
-    raise ActionDimAbort(f"step={step} {msg}  (report: {checkpoint_dir}/action_dim_abort.md)")
+        _write_action_dim_abort_report(checkpoint_dir, report)
+        _write_loss_probe(checkpoint_dir, step, np.asarray(failing_mat))
+    reasons = "; ".join(report["reasons"])
+    raise ActionDimAbort(f"step={step} rank={report['abort_rank']} {reasons} (see {checkpoint_dir}/action_dim_abort.json)")
 
 
 # ---------------------------------------------------------------------------
@@ -1348,18 +1332,19 @@ def _write_tb_debug(checkpoint_dir, step, infos, elapsed, log_interval) -> None:
         if not probe_mats:
             return
         mat = sum(probe_mats) / len(probe_mats)
-        real = mat[:, :16]
+        n_real = _probe_n_real(mat.shape[1])
+        real = mat[:, :n_real]
         dim = real.mean(axis=0)
-        for name, v in zip(_TB_DIM_NAMES, dim.tolist()):
+        for name, v in zip(_probe_names(len(dim)), dim.tolist()):
             writer.add_scalar("Action loss dim/%s" % name, float(v), step)
         writer.add_scalar("training/real_mean", float(real.mean()), step)
         writer.add_scalar("training/unpad_loss", float(real.mean()), step)
         writer.add_scalar("training/unpad_dims", float(real.shape[1]), step)
-        if mat.shape[1] > 16:
-            writer.add_scalar("training/pad_mean", float(mat[:, 16:].mean()), step)
+        if mat.shape[1] > n_real:
+            writer.add_scalar("training/pad_mean", float(mat[:, n_real:].mean()), step)
         writer.add_scalar("Action loss group/joints", float(dim[np.asarray(_JOINT_IDX)].mean()), step)
         writer.add_scalar("Action loss group/gripper", float(dim[np.asarray(_GRIP_IDX)].mean()), step)
-        per_step = mat.mean(axis=1)
+        per_step = real.mean(axis=1)
         writer.add_scalar("Action loss step/first", float(per_step[0]), step)
         writer.add_scalar("Action loss step/last", float(per_step[-1]), step)
         writer.add_scalar(
@@ -1475,7 +1460,7 @@ def _group_detailed_loss(losses, debug_cats, data_config, hists_out=None) -> dic
             return out
         with torch.no_grad():
             per = losses.detach().float()
-            d = min(16, per.shape[-1])
+            d = _probe_n_real(per.shape[-1])
             per = per[..., :d].mean(dim=tuple(range(1, per.ndim))).cpu().numpy()
         buckets = {repo: [float(x) for x in per]}
         if isinstance(debug_cats, dict):
@@ -1487,7 +1472,7 @@ def _group_detailed_loss(losses, debug_cats, data_config, hists_out=None) -> dic
                         buckets.setdefault("subtask/" + tag, []).append(float(per[i]))
             steps = debug_cats.get("annotation_steps")
             if steps and isinstance(losses, torch.Tensor) and losses.ndim == 3:
-                per_h = losses.detach().float().mean(dim=-1).cpu().numpy()
+                per_h = losses.detach()[..., :_probe_n_real(losses.shape[-1])].float().mean(dim=-1).cpu().numpy()
                 for i, blob in enumerate(list(steps)[: len(per_h)]):
                     records = str(blob or "").split(chr(31))
                     width = int(per_h.shape[1])
@@ -1502,7 +1487,7 @@ def _group_detailed_loss(losses, debug_cats, data_config, hists_out=None) -> dic
                         buckets.setdefault("ep_part/" + tag, []).append(float(per[i]))
             tasks = debug_cats.get("task")
             if tasks:
-                per_task = losses.detach().float().mean(dim=tuple(range(1, losses.ndim))).cpu().numpy()
+                per_task = per
                 for i, name in enumerate(list(tasks)[: len(per_task)]):
                     tag = " ".join(str(name or "").split())[:240]
                     if tag:
@@ -2066,7 +2051,8 @@ def _run_valid_loss(model, val_loader, device, use_ddp, is_main, step, steps_per
                 if isinstance(cats, dict):
                     names = list(cats.get("task") or [])
                 if isinstance(losses, torch.Tensor) and losses.ndim >= 2 and names:
-                    per = losses.detach().float().mean(dim=tuple(range(1, losses.ndim)))
+                    valid_losses = losses[..., :_probe_n_real(losses.shape[-1])] if losses.ndim == 3 else losses
+                    per = valid_losses.detach().float().mean(dim=tuple(range(1, losses.ndim)))
                     n_named = min(int(per.shape[0]), len(names))
                     for i in range(n_named):
                         tag = " ".join(str(names[i] or "").split())[:240]
@@ -2078,7 +2064,7 @@ def _run_valid_loss(model, val_loader, device, use_ddp, is_main, step, steps_per
                 if isinstance(cats, dict):
                     blobs = list(cats.get("annotation_steps") or [])
                 if isinstance(losses, torch.Tensor) and losses.ndim == 3 and blobs:
-                    per_h = losses.detach().float().mean(dim=-1)
+                    per_h = losses.detach()[..., :_probe_n_real(losses.shape[-1])].float().mean(dim=-1)
                     n_ann = min(int(per_h.shape[0]), len(blobs))
                     width = int(per_h.shape[1])
                     for i in range(n_ann):
@@ -2257,6 +2243,7 @@ def train_loop(config: _config.TrainConfig):
         # For resume, checkpoint_dir is already set to the experiment directory
         logging.info(f"Using existing experiment checkpoint directory: {config.checkpoint_dir}")
 
+    guard_settings = action_monitor.settings_for(config)
     _probe_connect_dataset(config, write=is_main)
     _init_robot_monitor(config, device)
 
@@ -2555,7 +2542,7 @@ def train_loop(config: _config.TrainConfig):
             if isinstance(losses, torch.Tensor) and losses.dim() == 3:
                 with torch.no_grad():
                     fm_probe = losses.detach().float().mean(dim=0).cpu().numpy()  # [H, D]
-            if fm_probe is not None:
+            if fm_probe is not None and guard_settings.needed:
                 _guard_action_dims(
                     checkpoint_dir=config.checkpoint_dir,
                     step=global_step,
@@ -2563,6 +2550,7 @@ def train_loop(config: _config.TrainConfig):
                     scalar_loss=float(loss.detach()),
                     is_main=is_main,
                     device=device,
+                    settings=guard_settings,
                 )
 
             cat_hists = {}
@@ -2675,7 +2663,7 @@ def train_loop(config: _config.TrainConfig):
                 probe_mat = None
                 if probe_mats:
                     probe_mat = sum(probe_mats) / len(probe_mats)
-                    real_n = min(16, int(probe_mat.shape[1]))
+                    real_n = _probe_n_real(probe_mat.shape[1])
                     unpad_now = float(probe_mat[:, :real_n].mean())
                     _write_loss_probe(
                         config.checkpoint_dir,

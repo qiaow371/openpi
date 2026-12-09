@@ -190,7 +190,8 @@ class RobotMonitor:
             if not isinstance(c[k],int) or c[k]<1: raise ValueError(k)
         for k in ('min_delta','warn_relative','warn_absolute','min_steps'):
             if not math.isfinite(c[k]) or c[k]<0: raise ValueError(k)
-        if c['units'] is not None and len(c['units'])!=len(names): raise ValueError('units mismatch')
+        import action_monitor
+        c['units'] = action_monitor.monitor_units(names, c['units'], bool(os.getenv('PI05_ROBOT_MONITOR_CONFIG')))
         ErrorAccumulator(horizon,len(names),device,c['tolerances'])
         self.decisions = DecisionState(c)
         self.windows = {}

@@ -66,6 +66,13 @@ def load_train_config(yaml_path: Path) -> tuple[_config.TrainConfig, str]:
 
     base = _config.get_config(str(config_name))
     overrides = {k: v for k, v in raw.items() if k not in META_KEYS}
+    # The monitor consumes its run-specific settings from OPENPI_TRAIN_YAML.
+    if "action_dim_guard" in overrides:
+        guard = overrides.pop("action_dim_guard")
+        if not isinstance(guard, dict):
+            raise ValueError("action_dim_guard must be a mapping")
+        if hasattr(base, "action_dim_guard") and "needed" in guard:
+            overrides["action_dim_guard"] = {"needed": guard["needed"]}
     merged = _merge_dataclass(base, overrides)
     return merged, framework
 

@@ -1,0 +1,81 @@
+assets_base_dir: /workspace/openpi/pen72_delta20_20261208/00136
+batch_size: 1536
+checkpoint_base_dir: /workspace/outputs/pen72_delta20
+config_name: pi05_aloha
+curation_switch:
+  needed: false
+  loss_lt: null
+data:
+  action_delay_sec: 0.2
+  adapt_to_pi: false
+  assets:
+    assets_dir: /workspace/openpi/pen72_delta20_20261208/00136
+    asset_id: .
+  camera_drop_prob:
+    head: 0.0
+    left_wrist: 0.0
+    right_wrist: 0.0
+  default_prompt: null
+  delta_action_dims:
+  - 20
+  drop_cameras: []
+  faktual: false
+  grip_hands: both
+  grip_left_plateau: 7
+  grip_left_radius: 15
+  grip_peak_weight: 2
+  grip_right_plateau: 7
+  grip_right_radius: 15
+  grip_sample: 1
+  grip_weight_schedule: smoothstep
+  image_keys:
+  - observation.images.front
+  - observation.images.left
+  - observation.images.right
+  interleave_grippers: true
+  prompt_from_subtask: false
+  prompt_from_task: true
+  release_left_plateau: 7
+  release_left_radius: 15
+  release_right_plateau: 7
+  release_right_radius: 15
+  repo_id: /workspace/openpi/pen72_delta20_20261208/views3/00136
+  target_fps: 15
+  use_delta_joint_actions: true
+  val_ratio: 0.1
+  val_seed: 42
+ema_decay: 0.99
+exp_name: rm03_mix_00126_00127_PI05_cty19_8gpu_fullft_ah10_d0p2_gripsample_ft_134_135_gripPeak2_plat7_rad15_release_smoothstep_sample1_step000072_00136_cty18_delta20_grip2_release2_sample1_bs192_monitor20_epochs100_losspending
+flow_loss: groot
+framework: pytorch
+fsdp_devices: 1
+keep_period: 5000
+log_interval: 5
+lr_schedule:
+  decay_lr: 1.0e-05
+  decay_steps: 40000
+  peak_lr: 0.0001
+  warmup_steps: 250
+model:
+  action_horizon: 10
+num_epochs: 100
+num_workers: 16
+optimizer:
+  b1: 0.9
+  b2: 0.95
+  clip_gradient_norm: 1.0
+  eps: 1.0e-08
+  weight_decay: 1.0e-10
+overwrite: false
+project_name: openpi
+pytorch_training_precision: bfloat16
+pytorch_weight_path: /workspace/openpi/models/rm03_mix_00126_00127_PI05_cty19_8gpu_fullft_ah10_d0p2_gripsample_ft_134_135_gripPeak2_plat7_rad15_release_smoothstep_sample1_losspending_step000072/pretrained_model
+resume: false
+save_every_epochs: 5
+seed: 42
+trainable_modules: all
+wandb_enabled: false
+action_dim_guard:
+  needed: false
+ppu_device_init:
+  needed: true

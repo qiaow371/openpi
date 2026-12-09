@@ -389,8 +389,8 @@ def create_torch_dataset(
     # Keep every in-episode frame, including the tail. LeRobot clips an action
     # index past the episode to the last frame and sets action_is_pad. The
     # image and state stay on this frame, so the tail RGB is a training input.
-    if action_horizon != 10 or not math.isclose(delay_sec, 0.2, abs_tol=1e-9):
-        raise ValueError("rm03 PI0.5 requires horizon=10 and delay=+0.2s")
+    if action_horizon <= 0 or action_horizon != model_config.action_horizon or not math.isclose(delay_sec, 0.2, abs_tol=1e-9):
+        raise ValueError("rm03 PI0.5 requires model and loader horizons to match and delay=+0.2s")
     eps = _episode_index_list(raw_dataset)
     frames = list(raw_dataset.hf_dataset["frame_index"])
     samples = getattr(raw_dataset, "_sample_indices", None)
@@ -413,8 +413,8 @@ def create_torch_dataset(
     else:
         dataset = IndexedSubset(raw_dataset, inside)
     logging.info(
-        "rm03 anchors split=%s frames=%s tail_repeat_last=%s horizon=10 delay=0.2 offset=%s",
-        split, len(dataset), tail, last_offset,
+        "rm03 anchors split=%s frames=%s tail_repeat_last=%s horizon=%s delay=0.2 offset=%s",
+        split, len(dataset), tail, action_horizon, last_offset,
     )
 
 
