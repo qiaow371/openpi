@@ -1,0 +1,68 @@
+--- a/src/openpi/models/model.py
++++ b/src/openpi/models/model.py
+@@ -90,7 +90,7 @@
+     # IMPORTANT: all non-default fields must come before fields with defaults.
+     # Required fields
+     # Images, in [-1, 1] float32.
+-    images: dict[str, at.Float[ArrayT, "*b h w c"]]
++    images: dict[str, at.Float[torch.Tensor, "batch frames h w c"] | at.Float[ArrayT, "*b h w c"]]
+     # Image masks, with same keys as images.
+     image_masks: dict[str, at.Bool[ArrayT, "*b"]]
+     # Low-dimensional robot state.
+@@ -179,6 +179,12 @@
+                         data["depths"][key] = (
+                             depth_img.to(torch.float32).permute(0, 3, 1, 2) / 255.0 * 2.0 - 1.0
+                         )
++        # A video has one camera mask and one state per batch item.
++        for key, image in data["image"].items():
++            if isinstance(image, torch.Tensor) and image.ndim == 5:
++                batch_shape = tuple(data["state"].shape[:-1])
++                if batch_shape not in (tuple(image.shape[:1]), tuple(image.shape[:2])):
++                    raise ValueError(f"{key}: image {image.shape} does not match state {data['state'].shape}")
+         return cls(
+             images=data["image"],
+             image_masks=data["image_mask"],
+--- a/src/openpi/models_pytorch/pi0_pytorch.py
++++ b/src/openpi/models_pytorch/pi0_pytorch.py
+@@ -200,7 +200,12 @@
+         merged = {
+             key: torch.stack([step.images[key] for step in steps], dim=1) for key in steps[0].images
+         }
+-        return steps[-1].replace(images=merged)
++        processed = steps[-1]
++        processed.images = {
++            key: self._memory_frames_hwc(video, key).permute(0, 1, 4, 2, 3).contiguous()
++            for key, video in merged.items()
++        }
++        return processed
+ 
+     def _embed_image(self, img: Tensor) -> Tensor:
+         memory = getattr(self, "memory_cfg", None)
+@@ -266,7 +271,15 @@
+             def image_embed_func(img):
+                 return self._embed_image(img)
+ 
+-            img_emb = self._apply_checkpoint(image_embed_func, img)
++            memory = getattr(self, "memory_cfg", None)
++            chunk = getattr(memory, "encoder_microbatch", None) if memory is not None and memory.needed else None
++            if chunk is not None and chunk < img.shape[0]:
++                img_emb = torch.cat([
++                    self._apply_checkpoint(image_embed_func, clip)
++                    for clip in img.split(chunk, dim=0)
++                ], dim=0)
++            else:
++                img_emb = self._apply_checkpoint(image_embed_func, img)
+ 
+             bsize, num_img_embs = img_emb.shape[:2]
+ 
+--- a/src/openpi/models_pytorch/memory.py
++++ b/src/openpi/models_pytorch/memory.py
+@@ -217,7 +217,7 @@
+     last_temporal_index = temporal_layers[-1] if (temporal_layers and num_frames > 1) else -1
+ 
+     flat_pixels = pixel_values.reshape(batch_size * num_frames, channels, height, width)
+-    hidden_states = vision_model.embeddings(flat_pixels)
++    hidden_states = vision_model.embeddings(flat_pixels).to(dtype=layers[0].layer_norm1.weight.dtype)
+     num_patches, hidden_size = hidden_states.shape[1:]
+     hidden_states = hidden_states.reshape(batch_size, num_frames, num_patches, hidden_size)
+     temporal_positions = temporal_sinusoidal_embedding(

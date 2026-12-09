@@ -1,0 +1,78 @@
+# 00120 10 Hz. memory.needed true.
+# 外部队列在 loss < 0.008 后才启动。权重从 /home/pi05/models 开始，优化器重开。
+config_name: pi05_aloha
+framework: pytorch
+exp_name: pi05_00120_a3_7npu_fullft_ah10_d0p2_fps10_memon_grip2_release2_sample1_epochs100_losspending
+project_name: openpi
+checkpoint_base_dir: /data/pi05/checkpoints
+assets_base_dir: /data/pi05/norm_stats/00120_fps10
+batch_size: 224
+num_epochs: 100
+seed: 42
+num_workers: 20
+log_interval: 5
+save_every_epochs: 5
+keep_period: 5000
+overwrite: false
+resume: false
+wandb_enabled: false
+fsdp_devices: 1
+ema_decay: 0.99
+trainable_modules: all
+flow_loss: groot
+pytorch_training_precision: bfloat16
+pytorch_weight_path: /home/pi05/models
+model:
+  action_horizon: 10
+lr_schedule:
+  warmup_steps: 250
+  peak_lr: 1.0e-4
+  decay_lr: 1.0e-5
+optimizer:
+  b1: 0.9
+  b2: 0.95
+  eps: 1.0e-8
+  weight_decay: 1.0e-10
+  clip_gradient_norm: 1.0
+data:
+  repo_id: /home/pi05/00120_20261028_rm03_dq_21
+  target_fps: 10
+  action_delay_sec: 0.2
+  assets:
+    assets_dir: /data/pi05/norm_stats/00120_fps10
+    asset_id: "."
+  prompt_from_task: true
+  prompt_from_subtask: false
+  adapt_to_pi: false
+  use_delta_joint_actions: true
+  interleave_grippers: false
+  action_dim_perm: [0, 1, 2, 3, 4, 5, 6, 14, 7, 8, 9, 10, 11, 12, 13, 15]
+  delta_action_dims: [7, -1, 7, -1]
+  val_ratio: 0.1
+  val_seed: 42
+  image_keys:
+    - observation.images.front
+    - observation.images.left
+    - observation.images.right
+  drop_cameras: []
+  grip_sample: 1
+  grip_peak_weight: 2
+  grip_left_plateau: 7
+  grip_right_plateau: 7
+  grip_left_radius: 15
+  grip_right_radius: 15
+  grip_hands: both
+  grip_weight_schedule: smoothstep
+  release_left_plateau: 7
+  release_right_plateau: 7
+  release_left_radius: 15
+  release_right_radius: 15
+  faktual: false
+embodiment:
+  needed: false
+memory:
+  needed: true
+  frames: 6
+  stride: 20
+  temporal_attention_every: 4
+  encoder_microbatch: 4
