@@ -16,3 +16,7 @@
 python scripts/train_from_yaml.py --config examples/cty_action_layout/ah50/train.yaml --dry-run
 python scripts/train_from_yaml.py --config examples/cty_action_layout/delta20/00136/train.yaml --dry-run
 ```
+
+## 发布核对
+
+在单进程 CPU 上调用本分支实际训练入口的 _guard_action_dims。step 0 的有限标量 1.01635 仅记录。同一维在 step 72、73、74 连续达到中位数的 14.3 倍时，第 74 步触发；NaN 立即触发。旧日志只提供单步数值，无法据此断定原实验能继续多少步。
