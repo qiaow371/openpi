@@ -249,7 +249,14 @@ def create_rlds_dataset(
     )
 
 
-def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip_norm_stats: bool = False) -> Dataset:
+def _camera_inputs(data_config, *, camera_drop: bool):
+    inputs = data_config.data_transforms.inputs
+    if camera_drop:
+        return inputs
+    return tuple(item for item in inputs if type(item).__name__ != "CameraDropProb")
+
+
+def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip_norm_stats: bool = False, camera_drop: bool = True) -> Dataset:
     """Transform the dataset by applying the data transforms."""
     norm_stats = {}
     if data_config.repo_id != "fake" and not skip_norm_stats:
@@ -260,12 +267,21 @@ def transform_dataset(dataset: Dataset, data_config: _config.DataConfig, *, skip
             )
         norm_stats = data_config.norm_stats
 
+    vector_stats = _transforms.filter_vector_norm_stats(norm_stats)
+    vector_norm = str(getattr(data_config, "vector_norm", "") or "").lower()
+    if vector_norm == "quantile":
+        use_quantiles = True
+    elif vector_norm == "zscore":
+        use_quantiles = False
+    else:
+        use_quantiles = bool(data_config.use_quantile_norm)
+
     return TransformedDataset(
         dataset,
         [
             *data_config.repack_transforms.inputs,
-            *data_config.data_transforms.inputs,
-            _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
+            *_camera_inputs(data_config, camera_drop=camera_drop),
+            _transforms.Normalize(vector_stats, use_quantiles=use_quantiles),
             *data_config.model_transforms.inputs,
         ],
     )
@@ -277,6 +293,7 @@ def transform_iterable_dataset(
     *,
     skip_norm_stats: bool = False,
     is_batched: bool = False,
+    camera_drop: bool = True,
 ) -> IterableDataset:
     """Transform the dataset by applying the data transforms."""
     norm_stats = {}
@@ -288,12 +305,21 @@ def transform_iterable_dataset(
             )
         norm_stats = data_config.norm_stats
 
+    vector_stats = _transforms.filter_vector_norm_stats(norm_stats)
+    vector_norm = str(getattr(data_config, "vector_norm", "") or "").lower()
+    if vector_norm == "quantile":
+        use_quantiles = True
+    elif vector_norm == "zscore":
+        use_quantiles = False
+    else:
+        use_quantiles = bool(data_config.use_quantile_norm)
+
     return IterableTransformedDataset(
         dataset,
         [
             *data_config.repack_transforms.inputs,
-            *data_config.data_transforms.inputs,
-            _transforms.Normalize(norm_stats, use_quantiles=data_config.use_quantile_norm),
+            *_camera_inputs(data_config, camera_drop=camera_drop),
+            _transforms.Normalize(vector_stats, use_quantiles=use_quantiles),
             *data_config.model_transforms.inputs,
         ],
         is_batched=is_batched,
@@ -333,6 +359,7 @@ def create_data_loader(
     skip_norm_stats: bool = False,
     framework: Literal["jax", "pytorch"] = "jax",
     episode_allowlist: set[int] | None = None,
+    split: str = "train",
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
     """Create a data loader for training.
 
@@ -344,6 +371,16 @@ def create_data_loader(
         skip_norm_stats: Whether to skip data normalization.
         framework: The framework to use ("jax" or "pytorch").
     """
+    from openpi.training.faktual import prepare, train_allowlist
+
+    config = prepare(config)
+    faktual_train = train_allowlist(config)
+    if faktual_train is not None:
+        episode_allowlist = (
+            faktual_train
+            if episode_allowlist is None
+            else set(episode_allowlist) & faktual_train
+        )
     data_config = config.data.create(config.assets_dirs, config.model)
     logging.info(f"data_config: {data_config}")
 
@@ -371,7 +408,57 @@ def create_data_loader(
         skip_norm_stats=skip_norm_stats,
         framework=framework,
         episode_allowlist=episode_allowlist,
+        split=split,
     )
+
+
+
+def _flora_sample_weights(dataset_holder, data_config, split, framework):
+    """Train-split anchor weights from FLORA subtasks. None keeps uniform sampling."""
+    if framework != "pytorch" or split not in (None, "train"):
+        return None
+    if getattr(data_config, "repo_id", None) in (None, "fake"):
+        return None
+    from openpi.training.flora_weights import RewardTaggedDataset, build_for_dataset, unwrap_index_chain
+
+    dataset = dataset_holder[0]
+    raw, chain = unwrap_index_chain(dataset)
+    if not hasattr(raw, "hf_dataset") or not hasattr(raw, "delta_indices"):
+        return None
+    keys = list(getattr(data_config, "action_sequence_keys", ()) or ())
+    deltas = raw.delta_indices or {}
+    action_key = next((key for key in keys if key in deltas), keys[0] if keys else "action")
+    rewards, sample_weights = build_for_dataset(
+        raw,
+        chain,
+        len(dataset),
+        action_key,
+        "train" if split in (None, "train") else split,
+        schedule=getattr(data_config, "grip_weight_schedule", None),
+        peak=getattr(data_config, "grip_peak_weight", None),
+        radius=getattr(data_config, "grip_radius", None),
+        hands=getattr(data_config, "grip_hands", None),
+        plateau=getattr(data_config, "grip_plateau", None),
+        left_radius=getattr(data_config, "grip_left_radius", None),
+        right_radius=getattr(data_config, "grip_right_radius", None),
+        left_plateau=getattr(data_config, "grip_left_plateau", None),
+        right_plateau=getattr(data_config, "grip_right_plateau", None),
+        grip_sample=getattr(data_config, "grip_sample", None),
+        release_left_radius=getattr(data_config, "release_left_radius", None),
+        release_right_radius=getattr(data_config, "release_right_radius", None),
+        release_left_plateau=getattr(data_config, "release_left_plateau", None),
+        release_right_plateau=getattr(data_config, "release_right_plateau", None),
+    )
+    if rewards is not None:
+        dataset_holder[0] = RewardTaggedDataset(dataset, rewards)
+        logging.info("FLORA reward weights attached for %s anchors via %s", len(dataset), action_key)
+    if sample_weights is not None:
+        logging.info(
+            "FLORA subtask sampling min=%s max=%s",
+            float(sample_weights.min()),
+            float(sample_weights.max()),
+        )
+    return sample_weights
 
 
 def create_torch_data_loader(
@@ -388,6 +475,7 @@ def create_torch_data_loader(
     seed: int = 0,
     framework: str = "jax",
     episode_allowlist: set[int] | None = None,
+    split: str = "train",
 ) -> DataLoader[tuple[_model.Observation, _model.Actions]]:
     """Create a data loader for training.
 
@@ -410,13 +498,27 @@ def create_torch_data_loader(
     if episode_allowlist is not None:
         dataset = FilterByEpisode(dataset, episode_allowlist)
         logging.info("FilterByEpisode keep %s frames from %s episodes", len(dataset), len(episode_allowlist))
-    dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats)
+    dataset = transform_dataset(dataset, data_config, skip_norm_stats=skip_norm_stats, camera_drop=camera_drop)
 
     # Use TorchDataLoader for both frameworks
     # For PyTorch DDP, create DistributedSampler and divide batch size by world size
     # For JAX, divide by process count
     sampler = None
-    if framework == "pytorch":
+    dataset_holder = [dataset]
+    flora_sample_weights = _flora_sample_weights(dataset_holder, data_config, split, framework)
+    dataset = dataset_holder[0]
+    if framework == "pytorch" and flora_sample_weights is not None:
+        from openpi.training.flora_weights import DistributedWeightedSampler
+
+        if torch.distributed.is_initialized():
+            replicas = torch.distributed.get_world_size()
+            rank = torch.distributed.get_rank()
+            local_batch_size = batch_size // replicas
+        else:
+            replicas, rank = 1, 0
+            local_batch_size = batch_size
+        sampler = DistributedWeightedSampler(flora_sample_weights, replicas, rank, seed)
+    elif framework == "pytorch":
         if torch.distributed.is_initialized():
             sampler = torch.utils.data.distributed.DistributedSampler(
                 dataset,
@@ -645,6 +747,26 @@ class DataLoaderImpl(DataLoader):
     def data_config(self) -> _config.DataConfig:
         return self._data_config
 
+
+    def set_epoch(self, epoch: int) -> None:
+        inner = getattr(self._data_loader, "_data_loader", None)
+        sampler = getattr(inner, "sampler", None)
+        if hasattr(sampler, "set_epoch"):
+            sampler.set_epoch(int(epoch))
+
+    def __len__(self) -> int:
+        if getattr(self._data_loader, "_num_batches", None):
+            return int(self._data_loader._num_batches)
+        return len(self._data_loader._data_loader)
+
+
     def __iter__(self):
+        from openpi.training.flora_weights import reset_batch_reward, set_batch_reward
+
         for batch in self._data_loader:
-            yield _model.Observation.from_dict(batch), batch["actions"]
+            reward = batch.pop("reward_weight", None) if isinstance(batch, dict) else None
+            token = set_batch_reward(reward)
+            try:
+                yield _model.Observation.from_dict(batch), batch["actions"]
+            finally:
+                reset_batch_reward(token)

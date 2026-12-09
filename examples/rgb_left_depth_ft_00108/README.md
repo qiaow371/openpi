@@ -15,3 +15,7 @@
 ```bash
 python scripts/train_from_yaml.py --config configs/train_pi05_ppu8_00108_rgb_depth_left_ft.yaml --dry-run
 ```
+
+## 发布核对
+
+用本机同版 00108 v2.1 作 dry-run，仅替换数据挂载路径。配置解析得到 8 卡全局 batch 384、每 epoch 63 步、100 epoch 共 6300 步，深度归一化与相机配置均被识别。

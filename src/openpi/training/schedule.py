@@ -16,6 +16,9 @@ def compute_dataset_length(config: _config.TrainConfig) -> tuple[int, bool]:
     Matches training data construction for length purposes. RLDS/DROID length is
     a hardcoded approximation (see ``DroidRldsDataset.__len__``).
     """
+    from openpi.training.faktual import prepare, train_allowlist
+
+    config = prepare(config)
     data_config = config.data.create(config.assets_dirs, config.model)
     if data_config.rlds_data_dir is not None:
         dataset = _data_loader.create_rlds_dataset(
@@ -29,6 +32,9 @@ def compute_dataset_length(config: _config.TrainConfig) -> tuple[int, bool]:
     dataset = _data_loader.create_torch_dataset(
         data_config, config.model.action_horizon, config.model
     )
+    allow = train_allowlist(config)
+    if allow is not None:
+        dataset = _data_loader.FilterByEpisode(dataset, allow)
     return len(dataset), False
 
 
@@ -86,39 +92,27 @@ def resolve_epoch_schedule(config: _config.TrainConfig) -> _config.TrainConfig:
             config.lr_schedule, decay_steps=num_train_steps
         )
 
-    if config.save_every_epochs is not None:
-        save_every = int(config.save_every_epochs)
-        if save_every <= 0:
-            raise ValueError(f"save_every_epochs must be positive, got {config.save_every_epochs}")
-        replace_kwargs["save_interval"] = save_every * steps_per_epoch
-
-    if config.save_full_every_epochs is not None:
-        save_full_every = int(config.save_full_every_epochs)
-        if save_full_every <= 0:
-            raise ValueError(f"save_full_every_epochs must be positive, got {config.save_full_every_epochs}")
-        save_full_interval = save_full_every * steps_per_epoch
-        replace_kwargs["save_full_interval"] = save_full_interval
-        save_interval = replace_kwargs.get("save_interval", config.save_interval)
-        if save_full_interval % int(save_interval) != 0:
-            logging.warning(
-                "save_full_interval=%s is not a multiple of save_interval=%s; "
-                "full checkpoints may not land on a params-save step",
-                save_full_interval,
-                save_interval,
-            )
-        # Orbax max_to_keep deletes non-keep_period steps. Pin keep_period to the
-        # full-save cadence so --resume still finds train_state.
-        keep_period = config.keep_period
-        if keep_period is None or save_full_interval % int(keep_period) != 0:
-            logging.warning(
-                "keep_period=%s would not retain full checkpoints at step %% %s == 0; "
-                "setting keep_period=%s",
-                keep_period,
-                save_full_interval,
-                save_full_interval,
-            )
-            replace_kwargs["keep_period"] = save_full_interval
-
+    # Full resume checkpoint every 5 epochs. Older yaml values are replaced.
+    save_every = 5
+    requested = getattr(config, "save_every_epochs", None)
+    if requested is not None and int(requested) != save_every:
+        logging.info(
+            "save_every_epochs=%s replaced by project cadence %s",
+            requested,
+            save_every,
+        )
+    replace_kwargs["save_every_epochs"] = save_every
+    replace_kwargs["save_interval"] = save_every * steps_per_epoch
+    if hasattr(config, "save_full_every_epochs") and getattr(config, "save_full_every_epochs", None) is not None:
+        logging.info(
+            "save_full_every_epochs=%s cleared; every %s-epoch save keeps optimizer state",
+            config.save_full_every_epochs,
+            save_every,
+        )
+    if hasattr(config, "save_full_every_epochs"):
+        replace_kwargs["save_full_every_epochs"] = None
+    if hasattr(config, "save_full_interval"):
+        replace_kwargs["save_full_interval"] = None
     resolved = dataclasses.replace(config, **replace_kwargs)
     logging.info(
         "Epoch schedule: num_epochs=%s dataset_len=%s%s batch_size=%s "
